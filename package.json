@@ -1,0 +1,18 @@
+{
+  "name": "rendex-music-bot",
+  "version": "1.0.0",
+  "description": "Standalone music bot microservice for Rendex Chat",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js"
+  },
+  "dependencies": {
+    "@livekit/rtc-node": "^0.13.24",
+    "dotenv": "^17.2.3",
+    "fastify": "^5.7.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.11"
+  }
+}
