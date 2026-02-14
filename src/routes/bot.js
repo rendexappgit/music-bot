@@ -9,7 +9,7 @@ async function botRoutes(fastify) {
   // Create a bot instance and connect it to a LiveKit room
   fastify.post('/join', async (request, reply) => {
     const { channelId, livekitUrl, token, callbackUrl } = request.body || {};
-
+    callbackUrl = "https://api.rendex.app"
     if (!channelId || !livekitUrl || !token || !callbackUrl) {
       return reply.code(400).send({ ok: false, error: 'Missing required fields: channelId, livekitUrl, token, callbackUrl' });
     }

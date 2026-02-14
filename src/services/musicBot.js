@@ -18,7 +18,6 @@ const path = require('path');
 const fs = require('fs');
 const { hrtime } = require('process');
 const { Room, RoomEvent, LocalAudioTrack, AudioSource, AudioFrame, TrackPublishOptions, TrackSource } = require('@livekit/rtc-node');
-const { AudioEncoding } = require('@livekit/rtc-node/dist/proto/room_pb.cjs');
 
 // cookies.txt path — music-bot ana dizininde
 const COOKIES_PATH = path.resolve(__dirname, '../../cookies.txt');
@@ -129,12 +128,13 @@ class MusicBot {
       this.audioTrack = LocalAudioTrack.createAudioTrack('music', this.audioSource);
       console.log(`[MusicBot:${this.channelId}] LocalAudioTrack created`);
 
-      const publishOptions = new TrackPublishOptions();
-      publishOptions.source = TrackSource.SOURCE_MICROPHONE;
-      // Hi-fi music settings: max Opus stereo bitrate, no DTX (silence detection kills music), no RED (redundant encoding overhead)
-      publishOptions.audioEncoding = new AudioEncoding({ maxBitrate: BigInt(510000) });
-      publishOptions.dtx = false;
-      publishOptions.red = false;
+      // Hi-fi music: 510kbps Opus stereo, no DTX (silence detection kills music), no RED (redundant encoding overhead)
+      const publishOptions = new TrackPublishOptions({
+        source: TrackSource.SOURCE_MICROPHONE,
+        audioEncoding: { maxBitrate: BigInt(510000) },
+        dtx: false,
+        red: false,
+      });
 
       if (this.room.localParticipant) {
         console.log(`[MusicBot:${this.channelId}] Publishing track...`);
