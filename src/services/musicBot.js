@@ -606,7 +606,9 @@ class MusicBot {
   }
 
   /**
-   * Start ffmpeg pipeline with a seek offset (-ss)
+   * Start ffmpeg pipeline with a seek offset (-ss after -i = output seeking).
+   * Output seeking decodes from start then discards frames — slower but accurate
+   * and doesn't break on signed/partial HTTP URLs like input seeking does.
    */
   async _startPipelineWithOffset(audioUrl, isHLS = false, offsetSec = 0) {
     this.ffmpegDone = false;
@@ -614,12 +616,15 @@ class MusicBot {
     this.leftoverBuffer = null;
     this.framesPlayed = 0;
 
+    // Input args: connection flags + input file
     const inputArgs = isHLS
-      ? ['-ss', String(offsetSec), '-i', audioUrl]
-      : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-ss', String(offsetSec), '-i', audioUrl];
+      ? ['-i', audioUrl]
+      : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-i', audioUrl];
 
+    // -ss AFTER -i = output seeking (accurate, works with all stream types)
     this.ffmpegProcess = spawn('ffmpeg', [
       ...inputArgs,
+      '-ss', String(offsetSec),
       '-af', 'bass=g=4:f=200,volume=0.95',
       '-f', 's16le',
       '-ar', String(SAMPLE_RATE),
@@ -671,15 +676,18 @@ class MusicBot {
       console.error(`[MusicBot:${this.channelId}] ffmpeg (seek) spawn error:`, err.message);
     });
 
-    // Wait for buffer to fill
+    // Seek uses smaller buffer threshold for faster response (~0.5s)
+    const SEEK_MIN_BUFFER = 25;
     const bufferTimeout = 15000;
     const startTime = Date.now();
 
-    while (this.frameQueue.length < MIN_BUFFER_FRAMES && Date.now() - startTime < bufferTimeout) {
-      await new Promise(r => setTimeout(r, 100));
+    while (this.frameQueue.length < SEEK_MIN_BUFFER && Date.now() - startTime < bufferTimeout) {
+      await new Promise(r => setTimeout(r, 50));
       if (this.ffmpegDone && this.frameQueue.length === 0) {
         throw new Error('ffmpeg failed to produce audio data after seek');
       }
+      // If we have ANY frames and ffmpeg is done, start immediately
+      if (this.ffmpegDone && this.frameQueue.length > 0) break;
     }
 
     if (this.frameQueue.length === 0) {
