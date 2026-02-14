@@ -210,13 +210,15 @@ class MusicBot {
 
     try {
       // Get audio URL via yt-dlp
-      console.log(`[MusicBot:${this.channelId}] Getting audio URL via yt-dlp...`);
+      const isDirectHTTPS = !trackUrl.includes('soundcloud.com');
+      console.log(`[MusicBot:${this.channelId}] Getting audio URL via yt-dlp... (direct: ${isDirectHTTPS})`);
       const audioUrl = await this._getAudioUrl(trackUrl);
       if (!audioUrl) throw new Error('Could not get audio URL');
-      console.log(`[MusicBot:${this.channelId}] Audio URL obtained`);
+      console.log(`[MusicBot:${this.channelId}] Audio URL obtained (HLS: ${audioUrl.includes('.m3u8')})`);
 
       // Start ffmpeg → PCM frame pipeline
-      await this._startPipeline(audioUrl);
+      const isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
+      await this._startPipeline(audioUrl, isHLS);
     } catch (error) {
       console.error(`[MusicBot:${this.channelId}] Play error:`, error.message);
       this.isPlaying = false;
@@ -232,8 +234,16 @@ class MusicBot {
     return new Promise((resolve, reject) => {
       // If it's not a URL, treat as YouTube video ID
       const url = trackUrl.startsWith('http') ? trackUrl : `https://www.youtube.com/watch?v=${trackUrl}`;
+      const isYouTube = url.includes('youtube.com') || url.includes('youtu.be');
+
+      // YouTube: force https protocol (HLS manifests cause ffmpeg 403)
+      // SoundCloud/other: use bestaudio (they serve HLS which ffmpeg handles fine)
+      const formatStr = isYouTube
+        ? 'bestaudio[protocol=https][abr>100]/bestaudio[protocol=https]'
+        : 'bestaudio';
+
       const args = [
-        '-f', 'bestaudio[protocol=https][abr>100]/bestaudio[protocol=https]',
+        '-f', formatStr,
         '-g',
         '--no-playlist',
         '--no-warnings',
@@ -241,7 +251,7 @@ class MusicBot {
         '--js-runtimes', 'node',
       ];
 
-      if (fs.existsSync(COOKIES_PATH)) {
+      if (isYouTube && fs.existsSync(COOKIES_PATH)) {
         args.push('--cookies', COOKIES_PATH);
       }
 
@@ -289,7 +299,7 @@ class MusicBot {
    * Start ffmpeg process that decodes audio to raw s16le PCM,
    * then feed PCM frames into LiveKit AudioSource via captureFrame().
    */
-  async _startPipeline(audioUrl) {
+  async _startPipeline(audioUrl, isHLS = false) {
     this.ffmpegDone = false;
     this.frameQueue = [];
     this.leftoverBuffer = null;
@@ -297,11 +307,13 @@ class MusicBot {
 
     // Spawn ffmpeg to produce raw s16le PCM at 48kHz stereo
     // Bass boost: +4dB below 200Hz to compensate for opus/webm low-end loss
+    // -reconnect flags only for direct HTTPS streams (YouTube); HLS (SoundCloud) handles reconnection itself
+    const inputArgs = isHLS
+      ? ['-i', audioUrl]
+      : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-i', audioUrl];
+
     this.ffmpegProcess = spawn('ffmpeg', [
-      '-reconnect', '1',
-      '-reconnect_streamed', '1',
-      '-reconnect_delay_max', '5',
-      '-i', audioUrl,
+      ...inputArgs,
       '-af', 'bass=g=4:f=200,volume=0.95',
       '-f', 's16le',
       '-ar', String(SAMPLE_RATE),
