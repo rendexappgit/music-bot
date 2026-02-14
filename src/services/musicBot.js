@@ -546,6 +546,154 @@ class MusicBot {
   }
 
   /**
+   * Seek to a position in seconds.
+   * Stops current ffmpeg pipeline and restarts with -ss offset.
+   * Requires knowing the current trackUrl so we can re-fetch & restart.
+   * @param {number} positionSec - Target position in seconds
+   * @param {string} trackUrl - The track URL to seek within
+   */
+  async seek(positionSec, trackUrl) {
+    if (!this.isPlaying && !this.isPaused) {
+      throw new Error('Cannot seek: not playing');
+    }
+
+    console.log(`[MusicBot:${this.channelId}] Seek to ${positionSec}s`);
+
+    // Stop current pipeline but keep room connection
+    this.isPlaybackLoopRunning = false;
+    if (this.playbackTimeout) {
+      clearTimeout(this.playbackTimeout);
+      this.playbackTimeout = null;
+    }
+    if (this.ffmpegProcess) {
+      try { this.ffmpegProcess.kill('SIGTERM'); } catch {}
+      this.ffmpegProcess = null;
+    }
+    this.frameQueue = [];
+    this.leftoverBuffer = null;
+    this.nextFrameTime = BigInt(0);
+    this.ffmpegDone = false;
+
+    const wasPaused = this.isPaused;
+    this.isPlaying = true;
+    this.isPaused = false;
+    this.playStartTime = Date.now() - (positionSec * 1000);
+    this.pauseOffset = positionSec;
+
+    try {
+      // Re-fetch audio URL
+      const audioUrl = await this._getAudioUrl(trackUrl);
+      if (!audioUrl) throw new Error('Could not get audio URL for seek');
+
+      const isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
+      await this._startPipelineWithOffset(audioUrl, isHLS, positionSec);
+
+      // If was paused before seek, pause again after pipeline is ready
+      if (wasPaused) {
+        this.isPaused = true;
+        this.isPlaybackLoopRunning = false;
+        this.pauseOffset = positionSec;
+        if (this.playbackTimeout) {
+          clearTimeout(this.playbackTimeout);
+          this.playbackTimeout = null;
+        }
+      }
+    } catch (error) {
+      console.error(`[MusicBot:${this.channelId}] Seek error:`, error.message);
+      this.isPlaying = false;
+      throw error;
+    }
+  }
+
+  /**
+   * Start ffmpeg pipeline with a seek offset (-ss)
+   */
+  async _startPipelineWithOffset(audioUrl, isHLS = false, offsetSec = 0) {
+    this.ffmpegDone = false;
+    this.frameQueue = [];
+    this.leftoverBuffer = null;
+    this.framesPlayed = 0;
+
+    const inputArgs = isHLS
+      ? ['-ss', String(offsetSec), '-i', audioUrl]
+      : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-ss', String(offsetSec), '-i', audioUrl];
+
+    this.ffmpegProcess = spawn('ffmpeg', [
+      ...inputArgs,
+      '-af', 'bass=g=4:f=200,volume=0.95',
+      '-f', 's16le',
+      '-ar', String(SAMPLE_RATE),
+      '-ac', String(CHANNELS),
+      '-acodec', 'pcm_s16le',
+      '-',
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+
+    let stderrBuf = '';
+
+    this.ffmpegProcess.stdout.on('data', (chunk) => {
+      if (!this.isPlaying && !this.isPaused) return;
+
+      if (this.leftoverBuffer && this.leftoverBuffer.length > 0) {
+        chunk = Buffer.concat([this.leftoverBuffer, chunk]);
+        this.leftoverBuffer = null;
+      }
+
+      let offset = 0;
+      while (offset + FRAME_SIZE_BYTES <= chunk.length) {
+        const frame = chunk.slice(offset, offset + FRAME_SIZE_BYTES);
+        const int16Array = new Int16Array(SAMPLES_PER_FRAME * CHANNELS);
+        for (let i = 0; i < int16Array.length; i++) {
+          int16Array[i] = frame.readInt16LE(i * 2);
+        }
+        this.frameQueue.push(int16Array);
+        offset += FRAME_SIZE_BYTES;
+      }
+
+      if (offset < chunk.length) {
+        this.leftoverBuffer = chunk.slice(offset);
+      }
+    });
+
+    this.ffmpegProcess.stderr.on('data', (data) => {
+      stderrBuf += data.toString();
+    });
+
+    this.ffmpegProcess.on('close', (code) => {
+      this.ffmpegDone = true;
+      this.ffmpegProcess = null;
+      if (code !== 0 && code !== null) {
+        const lastLines = stderrBuf.split('\n').slice(-5).join('\n');
+        console.error(`[MusicBot:${this.channelId}] ffmpeg (seek) exited code ${code}:`, lastLines);
+      }
+    });
+
+    this.ffmpegProcess.on('error', (err) => {
+      console.error(`[MusicBot:${this.channelId}] ffmpeg (seek) spawn error:`, err.message);
+    });
+
+    // Wait for buffer to fill
+    const bufferTimeout = 15000;
+    const startTime = Date.now();
+
+    while (this.frameQueue.length < MIN_BUFFER_FRAMES && Date.now() - startTime < bufferTimeout) {
+      await new Promise(r => setTimeout(r, 100));
+      if (this.ffmpegDone && this.frameQueue.length === 0) {
+        throw new Error('ffmpeg failed to produce audio data after seek');
+      }
+    }
+
+    if (this.frameQueue.length === 0) {
+      throw new Error('Timeout waiting for audio data after seek');
+    }
+
+    console.log(`[MusicBot:${this.channelId}] Seek pipeline ready, ${this.frameQueue.length} frames buffered`);
+
+    this.isPlaybackLoopRunning = true;
+    this.nextFrameTime = hrtime.bigint();
+    this._scheduleNextFrame();
+  }
+
+  /**
    * Stop playback completely
    */
   async stop() {

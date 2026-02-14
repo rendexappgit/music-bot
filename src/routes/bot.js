@@ -99,6 +99,26 @@ async function botRoutes(fastify) {
     }
   });
 
+  // ── POST /bot/seek ──
+  // Seek to a position in the current track
+  fastify.post('/seek', async (request, reply) => {
+    const { channelId, position, trackUrl } = request.body || {};
+    if (!channelId || position === undefined || !trackUrl) {
+      return reply.code(400).send({ ok: false, error: 'Missing required fields: channelId, position, trackUrl' });
+    }
+
+    const bot = getBot(channelId);
+    if (!bot) return reply.code(404).send({ ok: false, error: 'Bot not found for this channel', code: 'BOT_NOT_FOUND' });
+
+    try {
+      await bot.seek(Number(position), trackUrl);
+      return { ok: true, channelId, position: bot.getPosition(), status: bot.isPaused ? 'paused' : 'playing' };
+    } catch (error) {
+      fastify.log.error(`[/bot/seek] Error for ${channelId}:`, error.message);
+      return reply.code(500).send({ ok: false, error: error.message, code: 'SEEK_FAILED' });
+    }
+  });
+
   // ── POST /bot/stop ──
   // Stop playback but keep bot connected
   fastify.post('/stop', async (request, reply) => {
