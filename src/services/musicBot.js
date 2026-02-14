@@ -14,8 +14,15 @@
  */
 
 const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
 const { hrtime } = require('process');
 const { Room, RoomEvent, LocalAudioTrack, AudioSource, AudioFrame, TrackPublishOptions, TrackSource } = require('@livekit/rtc-node');
+const { AudioEncoding } = require('@livekit/rtc-node/dist/proto/room_pb.cjs');
+
+// cookies.txt path — music-bot ana dizininde
+const COOKIES_PATH = path.resolve(__dirname, '../../cookies.txt');
+const config = require('../config');
 
 // Audio settings (48kHz stereo — LiveKit standard)
 const SAMPLE_RATE = 48000;
@@ -55,7 +62,6 @@ class MusicBot {
 
     // Playback state
     this.ffmpegProcess = null;
-    this.ytdlpProcess = null;
     this.frameQueue = [];
     this.leftoverBuffer = null;
     this.playbackTimeout = null;
@@ -80,35 +86,72 @@ class MusicBot {
     if (this.isJoined) return;
 
     console.log(`[MusicBot:${this.channelId}] Joining room ${this.roomName}...`);
+    console.log(`[MusicBot:${this.channelId}] LiveKit URL: ${this.livekitUrl}`);
+    console.log(`[MusicBot:${this.channelId}] Token (first 20): ${this.token?.substring(0, 20)}...`);
 
     this.room = new Room();
 
-    this.room.on(RoomEvent.Disconnected, () => {
-      console.log(`[MusicBot:${this.channelId}] Room disconnected`);
+    this.room.on(RoomEvent.Disconnected, (reason) => {
+      console.log(`[MusicBot:${this.channelId}] Room disconnected, reason: ${reason}`);
       this.isJoined = false;
       this.isPublished = false;
     });
 
-    await this.room.connect(this.livekitUrl, this.token, {
-      autoSubscribe: false,
-    });
+    try {
+      console.log(`[MusicBot:${this.channelId}] Calling room.connect()...`);
+      const connectStart = Date.now();
 
-    console.log(`[MusicBot:${this.channelId}] Connected to room!`);
+      // Add a 15s timeout to prevent room.connect() from hanging forever
+      const connectPromise = this.room.connect(this.livekitUrl, this.token, {
+        autoSubscribe: false,
+      });
+      const timeoutPromise = new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('room.connect() timed out after 15s')), 15000);
+      });
 
-    // Create AudioSource and publish track
-    this.audioSource = new AudioSource(SAMPLE_RATE, CHANNELS);
-    this.audioTrack = LocalAudioTrack.createAudioTrack('music', this.audioSource);
+      await Promise.race([connectPromise, timeoutPromise]);
+      console.log(`[MusicBot:${this.channelId}] room.connect() resolved! (${Date.now() - connectStart}ms)`);
+    } catch (connectErr) {
+      console.error(`[MusicBot:${this.channelId}] room.connect() FAILED:`, connectErr.message);
+      console.error(`[MusicBot:${this.channelId}] Full error:`, connectErr);
+      // Clean up the room on failure
+      try { await this.room.disconnect(); } catch {}
+      this.room = null;
+      throw connectErr;
+    }
 
-    const publishOptions = new TrackPublishOptions();
-    publishOptions.source = TrackSource.SOURCE_MICROPHONE;
+    try {
+      console.log(`[MusicBot:${this.channelId}] Creating AudioSource...`);
+      this.audioSource = new AudioSource(SAMPLE_RATE, CHANNELS);
+      console.log(`[MusicBot:${this.channelId}] AudioSource created`);
 
-    if (this.room.localParticipant) {
-      await this.room.localParticipant.publishTrack(this.audioTrack, publishOptions);
-      this.isPublished = true;
-      console.log(`[MusicBot:${this.channelId}] Audio track published`);
+      console.log(`[MusicBot:${this.channelId}] Creating LocalAudioTrack...`);
+      this.audioTrack = LocalAudioTrack.createAudioTrack('music', this.audioSource);
+      console.log(`[MusicBot:${this.channelId}] LocalAudioTrack created`);
+
+      const publishOptions = new TrackPublishOptions();
+      publishOptions.source = TrackSource.SOURCE_MICROPHONE;
+      // Hi-fi music settings: max Opus stereo bitrate, no DTX (silence detection kills music), no RED (redundant encoding overhead)
+      publishOptions.audioEncoding = new AudioEncoding({ maxBitrate: BigInt(510000) });
+      publishOptions.dtx = false;
+      publishOptions.red = false;
+
+      if (this.room.localParticipant) {
+        console.log(`[MusicBot:${this.channelId}] Publishing track...`);
+        await this.room.localParticipant.publishTrack(this.audioTrack, publishOptions);
+        this.isPublished = true;
+        console.log(`[MusicBot:${this.channelId}] Audio track published!`);
+      } else {
+        console.error(`[MusicBot:${this.channelId}] No localParticipant after connect!`);
+      }
+    } catch (publishErr) {
+      console.error(`[MusicBot:${this.channelId}] Publish FAILED:`, publishErr.message);
+      console.error(`[MusicBot:${this.channelId}] Full error:`, publishErr);
+      throw publishErr;
     }
 
     this.isJoined = true;
+    console.log(`[MusicBot:${this.channelId}] Join complete - isJoined: true, isPublished: ${this.isPublished}`);
   }
 
   /**
@@ -148,10 +191,11 @@ class MusicBot {
   }
 
   /**
-   * Play a track by videoId using yt-dlp + ffmpeg → PCM → AudioFrame pipeline
+   * Play a track using yt-dlp + ffmpeg → PCM → AudioFrame pipeline
+   * @param {string} trackUrl - Full URL (YouTube, SoundCloud, etc.) or YouTube video ID
    */
-  async play(videoId) {
-    console.log(`[MusicBot:${this.channelId}] Play: ${videoId}`);
+  async play(trackUrl) {
+    console.log(`[MusicBot:${this.channelId}] Play: ${trackUrl}`);
 
     if (!this.isJoined) {
       await this.join();
@@ -167,11 +211,11 @@ class MusicBot {
     try {
       // Get audio URL via yt-dlp
       console.log(`[MusicBot:${this.channelId}] Getting audio URL via yt-dlp...`);
-      const audioUrl = await this._getAudioUrl(videoId);
+      const audioUrl = await this._getAudioUrl(trackUrl);
       if (!audioUrl) throw new Error('Could not get audio URL');
       console.log(`[MusicBot:${this.channelId}] Audio URL obtained`);
 
-      // Start yt-dlp → ffmpeg → PCM frame pipeline
+      // Start ffmpeg → PCM frame pipeline
       await this._startPipeline(audioUrl);
     } catch (error) {
       console.error(`[MusicBot:${this.channelId}] Play error:`, error.message);
@@ -181,28 +225,49 @@ class MusicBot {
   }
 
   /**
-   * Get audio stream URL from YouTube via yt-dlp
+   * Get audio stream URL via yt-dlp (supports YouTube, SoundCloud, etc.)
+   * @param {string} trackUrl - Full URL or YouTube video ID
    */
-  _getAudioUrl(videoId) {
+  _getAudioUrl(trackUrl) {
     return new Promise((resolve, reject) => {
-      const url = `https://www.youtube.com/watch?v=${videoId}`;
-      const proc = spawn('yt-dlp', [
-        '-f', 'bestaudio',
+      // If it's not a URL, treat as YouTube video ID
+      const url = trackUrl.startsWith('http') ? trackUrl : `https://www.youtube.com/watch?v=${trackUrl}`;
+      const args = [
+        '-f', 'bestaudio[protocol=https][abr>100]/bestaudio[protocol=https]',
         '-g',
         '--no-playlist',
         '--no-warnings',
-        url,
-      ]);
+        '--no-check-certificates',
+        '--js-runtimes', 'node',
+      ];
 
-      this.ytdlpProcess = proc;
+      if (fs.existsSync(COOKIES_PATH)) {
+        args.push('--cookies', COOKIES_PATH);
+      }
+
+      args.push(url);
+
+      const proc = spawn('yt-dlp', args);
+
       let stdout = '';
       let stderr = '';
+      let settled = false;
+
+      const timeout = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try { proc.kill('SIGTERM'); } catch {}
+          reject(new Error('yt-dlp timed out after 30s'));
+        }
+      }, 30000);
 
       proc.stdout.on('data', (data) => { stdout += data.toString(); });
       proc.stderr.on('data', (data) => { stderr += data.toString(); });
 
       proc.on('close', (code) => {
-        this.ytdlpProcess = null;
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
         if (code !== 0) {
           console.error(`[MusicBot:${this.channelId}] yt-dlp error:`, stderr.trim());
           reject(new Error(`yt-dlp exited with code ${code}`));
@@ -212,7 +277,9 @@ class MusicBot {
       });
 
       proc.on('error', (err) => {
-        this.ytdlpProcess = null;
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
         reject(new Error(`yt-dlp not found: ${err.message}`));
       });
     });
@@ -229,11 +296,13 @@ class MusicBot {
     this.framesPlayed = 0;
 
     // Spawn ffmpeg to produce raw s16le PCM at 48kHz stereo
+    // Bass boost: +4dB below 200Hz to compensate for opus/webm low-end loss
     this.ffmpegProcess = spawn('ffmpeg', [
       '-reconnect', '1',
       '-reconnect_streamed', '1',
       '-reconnect_delay_max', '5',
       '-i', audioUrl,
+      '-af', 'bass=g=4:f=200,volume=0.95',
       '-f', 's16le',
       '-ar', String(SAMPLE_RATE),
       '-ac', String(CHANNELS),
@@ -391,10 +460,6 @@ class MusicBot {
       try { this.ffmpegProcess.kill('SIGTERM'); } catch {}
       this.ffmpegProcess = null;
     }
-    if (this.ytdlpProcess) {
-      try { this.ytdlpProcess.kill('SIGTERM'); } catch {}
-      this.ytdlpProcess = null;
-    }
 
     this.frameQueue = [];
     this.leftoverBuffer = null;
@@ -418,7 +483,10 @@ class MusicBot {
       console.log(`[MusicBot:${this.channelId}] Track ended, notifying main API...`);
       const response = await fetch(this.callbackUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${config.serviceSecret}`,
+        },
         body: JSON.stringify({
           channelId: this.channelId,
           event: 'track_ended',

@@ -7,7 +7,7 @@ const config = require('../config');
 async function validateServiceAuth(request, reply) {
   const authHeader = request.headers.authorization;
   if (!authHeader || authHeader !== `Bearer ${config.serviceSecret}`) {
-    reply.code(401).send({ ok: false, error: 'Unauthorized' });
+    return reply.code(401).send({ ok: false, error: 'Unauthorized' });
   }
 }
 

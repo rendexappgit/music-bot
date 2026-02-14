@@ -15,23 +15,30 @@ async function botRoutes(fastify) {
     }
 
     try {
+      fastify.log.info(`[/bot/join] channelId=${channelId}, livekitUrl=${livekitUrl}, hasToken=${!!token}`);
       const bot = createBot(channelId, livekitUrl, token, callbackUrl);
       await bot.join();
       return { ok: true, channelId, status: 'joined' };
     } catch (error) {
       fastify.log.error(`[/bot/join] Error for ${channelId}:`, error.message);
+      // Clean up bot on join failure
+      try { await removeBot(channelId); } catch {}
       return reply.code(500).send({ ok: false, error: error.message, code: 'JOIN_FAILED' });
     }
   });
 
   // ── POST /bot/play ──
   // Start playing a track. Auto-joins if not already in room.
+  // Accepts trackUrl (full URL) or videoId (YouTube ID, backwards compat)
   fastify.post('/play', async (request, reply) => {
-    const { channelId, videoId, livekitUrl, token, callbackUrl } = request.body || {};
+    const { channelId, trackUrl, videoId, livekitUrl, token, callbackUrl } = request.body || {};
+    const resolvedUrl = trackUrl || videoId;
 
-    if (!channelId || !videoId) {
-      return reply.code(400).send({ ok: false, error: 'Missing required fields: channelId, videoId' });
+    if (!channelId || !resolvedUrl) {
+      return reply.code(400).send({ ok: false, error: 'Missing required fields: channelId, trackUrl (or videoId)' });
     }
+
+    fastify.log.info(`[/bot/play] channelId=${channelId}, trackUrl=${resolvedUrl}, livekitUrl=${livekitUrl}, callbackUrl=${callbackUrl}, hasToken=${!!token}`);
 
     try {
       let bot = getBot(channelId);
@@ -48,10 +55,12 @@ async function botRoutes(fastify) {
         if (callbackUrl) bot.updateCallbackUrl(callbackUrl);
       }
 
-      await bot.play(videoId);
-      return { ok: true, channelId, videoId, status: 'playing' };
+      await bot.play(resolvedUrl);
+      return { ok: true, channelId, trackUrl: resolvedUrl, status: 'playing' };
     } catch (error) {
       fastify.log.error(`[/bot/play] Error for ${channelId}:`, error.message);
+      // Clean up bot on play failure so next attempt creates fresh instance
+      try { await removeBot(channelId); } catch {}
       return reply.code(500).send({ ok: false, error: error.message, code: 'PLAY_FAILED' });
     }
   });
