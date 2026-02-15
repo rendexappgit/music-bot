@@ -4,7 +4,7 @@
  * Manages per-channel music bot instances using @livekit/rtc-node.
  * Based on jubbio.js AudioPlayer pattern: AudioSource + AudioFrame + captureFrame().
  *
- * Pipeline: yt-dlp → ffmpeg (s16le PCM) → AudioFrame → LiveKit AudioSource
+ * Pipeline: yt-dlp/direct URL → ffmpeg (s16le PCM) → AudioFrame → LiveKit AudioSource
  *
  * Key differences from monolith version:
  * - No Redis access — queue managed by main API
@@ -14,13 +14,9 @@
  */
 
 const { spawn } = require('child_process');
-const path = require('path');
-const fs = require('fs');
 const { hrtime } = require('process');
 const { Room, RoomEvent, LocalAudioTrack, AudioSource, AudioFrame, TrackPublishOptions, TrackSource } = require('@livekit/rtc-node');
 
-// cookies.txt path — music-bot ana dizininde
-const COOKIES_PATH = path.resolve(__dirname, '../../cookies.txt');
 const config = require('../config');
 
 // Audio settings (48kHz stereo — LiveKit standard)
@@ -75,6 +71,11 @@ class MusicBot {
     this.playStartTime = null;
     this.pauseOffset = 0;
     this._destroyed = false;
+
+    // Cached audio URL — reused for seek so we skip yt-dlp
+    this.currentAudioUrl = null;
+    this.currentTrackUrl = null;
+    this.currentIsHLS = false;
   }
 
   /**
@@ -131,7 +132,7 @@ class MusicBot {
       // Hi-fi music: 510kbps Opus stereo, no DTX (silence detection kills music), no RED (redundant encoding overhead)
       const publishOptions = new TrackPublishOptions({
         source: TrackSource.SOURCE_MICROPHONE,
-        audioEncoding: { maxBitrate: BigInt(510000) },
+        audioEncoding: { maxBitrate: BigInt(320000) },
         dtx: false,
         red: false,
       });
@@ -191,8 +192,8 @@ class MusicBot {
   }
 
   /**
-   * Play a track using yt-dlp + ffmpeg → PCM → AudioFrame pipeline
-   * @param {string} trackUrl - Full URL (YouTube, SoundCloud, etc.) or YouTube video ID
+   * Play a track using yt-dlp/direct URL + ffmpeg → PCM → AudioFrame pipeline
+   * @param {string} trackUrl - Full URL (SoundCloud, Bandcamp, etc.) or direct audio URL
    */
   async play(trackUrl) {
     console.log(`[MusicBot:${this.channelId}] Play: ${trackUrl}`);
@@ -214,10 +215,16 @@ class MusicBot {
       console.log(`[MusicBot:${this.channelId}] Getting audio URL via yt-dlp... (direct: ${isDirectHTTPS})`);
       const audioUrl = await this._getAudioUrl(trackUrl);
       if (!audioUrl) throw new Error('Could not get audio URL');
-      console.log(`[MusicBot:${this.channelId}] Audio URL obtained (HLS: ${audioUrl.includes('.m3u8')})`);
+
+      const isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
+      console.log(`[MusicBot:${this.channelId}] Audio URL obtained (HLS: ${isHLS})`);
+
+      // Cache for seek reuse
+      this.currentAudioUrl = audioUrl;
+      this.currentTrackUrl = trackUrl;
+      this.currentIsHLS = isHLS;
 
       // Start ffmpeg → PCM frame pipeline
-      const isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
       await this._startPipeline(audioUrl, isHLS);
     } catch (error) {
       console.error(`[MusicBot:${this.channelId}] Play error:`, error.message);
@@ -227,35 +234,26 @@ class MusicBot {
   }
 
   /**
-   * Get audio stream URL via yt-dlp (supports YouTube, SoundCloud, etc.)
-   * @param {string} trackUrl - Full URL or YouTube video ID
+   * Get audio stream URL via yt-dlp (SoundCloud, Bandcamp, etc.)
+   * For direct URLs (uploaded MP3s, R2 links), returns the URL directly.
+   * @param {string} trackUrl - Full URL (SoundCloud, Bandcamp, or direct audio URL)
    */
   _getAudioUrl(trackUrl) {
+    // Direct audio URL (uploaded MP3, R2 CDN link) — skip yt-dlp
+    if (this._isDirectAudioUrl(trackUrl)) {
+      return Promise.resolve(trackUrl);
+    }
+
     return new Promise((resolve, reject) => {
-      // If it's not a URL, treat as YouTube video ID
-      const url = trackUrl.startsWith('http') ? trackUrl : `https://www.youtube.com/watch?v=${trackUrl}`;
-      const isYouTube = url.includes('youtube.com') || url.includes('youtu.be');
-
-      // YouTube: force https protocol (HLS manifests cause ffmpeg 403)
-      // SoundCloud/other: use bestaudio (they serve HLS which ffmpeg handles fine)
-      const formatStr = isYouTube
-        ? 'bestaudio[protocol=https][abr>100]/bestaudio[protocol=https]'
-        : 'bestaudio';
-
       const args = [
-        '-f', formatStr,
+        '-f', 'bestaudio',
         '-g',
         '--no-playlist',
         '--no-warnings',
         '--no-check-certificates',
-        '--js-runtimes', 'node',
       ];
 
-      if (isYouTube && fs.existsSync(COOKIES_PATH)) {
-        args.push('--cookies', COOKIES_PATH);
-      }
-
-      args.push(url);
+      args.push(trackUrl);
 
       const proc = spawn('yt-dlp', args);
 
@@ -296,6 +294,17 @@ class MusicBot {
   }
 
   /**
+   * Check if URL is a direct audio file (skip yt-dlp)
+   */
+  _isDirectAudioUrl(url) {
+    if (!url || !url.startsWith('http')) return false;
+    const lower = url.toLowerCase();
+    return lower.endsWith('.mp3') || lower.endsWith('.wav') || lower.endsWith('.ogg')
+      || lower.endsWith('.m4a') || lower.endsWith('.flac') || lower.endsWith('.opus')
+      || lower.includes('/audio/') || lower.includes('r2.dev');
+  }
+
+  /**
    * Start ffmpeg process that decodes audio to raw s16le PCM,
    * then feed PCM frames into LiveKit AudioSource via captureFrame().
    */
@@ -307,14 +316,14 @@ class MusicBot {
 
     // Spawn ffmpeg to produce raw s16le PCM at 48kHz stereo
     // Bass boost: +4dB below 200Hz to compensate for opus/webm low-end loss
-    // -reconnect flags only for direct HTTPS streams (YouTube); HLS (SoundCloud) handles reconnection itself
+    // -reconnect flags for direct HTTPS streams; HLS (SoundCloud) handles reconnection itself
     const inputArgs = isHLS
       ? ['-i', audioUrl]
       : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-i', audioUrl];
 
     this.ffmpegProcess = spawn('ffmpeg', [
       ...inputArgs,
-      '-af', 'bass=g=4:f=200,volume=0.95',
+      '-af', 'aresample=resampler=soxr:precision=28,bass=g=4:f=75:w=0.7,equalizer=f=250:t=q:w=1:g=-2,treble=g=1.5:f=5000,alimiter=limit=0.98:level=disabled',
       '-f', 's16le',
       '-ar', String(SAMPLE_RATE),
       '-ac', String(CHANNELS),
@@ -337,13 +346,13 @@ class MusicBot {
       let offset = 0;
       while (offset + FRAME_SIZE_BYTES <= chunk.length) {
         const frame = chunk.slice(offset, offset + FRAME_SIZE_BYTES);
-        const int16Array = new Int16Array(SAMPLES_PER_FRAME * CHANNELS);
+        const int16Array = new Int16Array(frame.buffer, frame.byteOffset, SAMPLES_PER_FRAME * CHANNELS);
 
         for (let i = 0; i < int16Array.length; i++) {
           int16Array[i] = frame.readInt16LE(i * 2);
         }
 
-        this.frameQueue.push(int16Array);
+        this.frameQueue.push(new Int16Array(int16Array)); // kopya istiyorsan
         offset += FRAME_SIZE_BYTES;
       }
 
@@ -479,6 +488,11 @@ class MusicBot {
     this.ffmpegDone = false;
     this.isPlaying = false;
     this.isPaused = false;
+
+    // Clear cached URL so next play() fetches fresh
+    this.currentAudioUrl = null;
+    this.currentTrackUrl = null;
+    this.currentIsHLS = false;
   }
 
   /**
@@ -547,16 +561,17 @@ class MusicBot {
 
   /**
    * Seek to a position in seconds.
-   * Stops current ffmpeg pipeline and restarts with -ss offset.
-   * Requires knowing the current trackUrl so we can re-fetch & restart.
+   * Uses cached audio URL (skips yt-dlp) + input seeking (-ss before -i) for speed.
+   * Falls back to re-fetching URL if cached one is missing/expired.
    * @param {number} positionSec - Target position in seconds
-   * @param {string} trackUrl - The track URL to seek within
+   * @param {string} trackUrl - The track URL (fallback if no cached URL)
    */
   async seek(positionSec, trackUrl) {
     if (!this.isPlaying && !this.isPaused) {
       throw new Error('Cannot seek: not playing');
     }
 
+    const seekStart = Date.now();
     console.log(`[MusicBot:${this.channelId}] Seek to ${positionSec}s`);
 
     // Stop current pipeline but keep room connection
@@ -581,12 +596,23 @@ class MusicBot {
     this.pauseOffset = positionSec;
 
     try {
-      // Re-fetch audio URL
-      const audioUrl = await this._getAudioUrl(trackUrl);
-      if (!audioUrl) throw new Error('Could not get audio URL for seek');
+      // Use cached audio URL if available (saves ~1.5s yt-dlp call)
+      let audioUrl = this.currentAudioUrl;
+      let isHLS = this.currentIsHLS;
 
-      const isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
-      await this._startPipelineWithOffset(audioUrl, isHLS, positionSec);
+      if (!audioUrl) {
+        console.log(`[MusicBot:${this.channelId}] No cached URL, fetching via yt-dlp...`);
+        audioUrl = await this._getAudioUrl(trackUrl);
+        if (!audioUrl) throw new Error('Could not get audio URL for seek');
+        isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
+        this.currentAudioUrl = audioUrl;
+        this.currentTrackUrl = trackUrl;
+        this.currentIsHLS = isHLS;
+      }
+
+      await this._startPipelineSeek(audioUrl, isHLS, positionSec);
+
+      console.log(`[MusicBot:${this.channelId}] Seek complete in ${Date.now() - seekStart}ms`);
 
       // If was paused before seek, pause again after pipeline is ready
       if (wasPaused) {
@@ -599,6 +625,28 @@ class MusicBot {
         }
       }
     } catch (error) {
+      // If cached URL failed (expired), retry with fresh URL
+      if (this.currentAudioUrl && error.message.includes('audio data')) {
+        console.log(`[MusicBot:${this.channelId}] Cached URL may be expired, retrying with fresh URL...`);
+        this.currentAudioUrl = null;
+        try {
+          const freshUrl = await this._getAudioUrl(trackUrl);
+          if (!freshUrl) throw new Error('Could not get audio URL for seek retry');
+          const isHLS = freshUrl.includes('.m3u8') || freshUrl.includes('m3u8');
+          this.currentAudioUrl = freshUrl;
+          this.currentTrackUrl = trackUrl;
+          this.currentIsHLS = isHLS;
+          await this._startPipelineSeek(freshUrl, isHLS, positionSec);
+          if (wasPaused) {
+            this.isPaused = true;
+            this.isPlaybackLoopRunning = false;
+            this.pauseOffset = positionSec;
+          }
+          return;
+        } catch (retryErr) {
+          console.error(`[MusicBot:${this.channelId}] Seek retry also failed:`, retryErr.message);
+        }
+      }
       console.error(`[MusicBot:${this.channelId}] Seek error:`, error.message);
       this.isPlaying = false;
       throw error;
@@ -606,32 +654,37 @@ class MusicBot {
   }
 
   /**
-   * Start ffmpeg pipeline with a seek offset (-ss after -i = output seeking).
-   * Output seeking decodes from start then discards frames — slower but accurate
-   * and doesn't break on signed/partial HTTP URLs like input seeking does.
+   * Start ffmpeg pipeline with seek offset.
+   * Uses input seeking (-ss BEFORE -i) for speed — ffmpeg sends HTTP Range
+   * request and jumps directly to the target position without decoding from start.
    */
-  async _startPipelineWithOffset(audioUrl, isHLS = false, offsetSec = 0) {
+  async _startPipelineSeek(audioUrl, isHLS = false, offsetSec = 0) {
     this.ffmpegDone = false;
     this.frameQueue = [];
     this.leftoverBuffer = null;
     this.framesPlayed = 0;
 
-    // Input args: connection flags + input file
-    const inputArgs = isHLS
-      ? ['-i', audioUrl]
-      : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-i', audioUrl];
+    // -ss BEFORE -i = input seeking (fast, uses HTTP byte-range for HTTPS streams)
+    const args = [];
 
-    // -ss AFTER -i = output seeking (accurate, works with all stream types)
-    this.ffmpegProcess = spawn('ffmpeg', [
-      ...inputArgs,
-      '-ss', String(offsetSec),
+    if (!isHLS) {
+      args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    }
+
+    // Input seeking: -ss before -i
+    args.push('-ss', String(offsetSec), '-i', audioUrl);
+
+    // Output filters and format
+    args.push(
       '-af', 'bass=g=4:f=200,volume=0.95',
       '-f', 's16le',
       '-ar', String(SAMPLE_RATE),
       '-ac', String(CHANNELS),
       '-acodec', 'pcm_s16le',
       '-',
-    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+    );
+
+    this.ffmpegProcess = spawn('ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] });
 
     let stderrBuf = '';
 
@@ -676,17 +729,16 @@ class MusicBot {
       console.error(`[MusicBot:${this.channelId}] ffmpeg (seek) spawn error:`, err.message);
     });
 
-    // Seek uses smaller buffer threshold for faster response (~0.5s)
-    const SEEK_MIN_BUFFER = 25;
-    const bufferTimeout = 15000;
+    // Minimal buffer for fastest seek response (~200ms of audio)
+    const SEEK_MIN_BUFFER = 10;
+    const bufferTimeout = 10000;
     const startTime = Date.now();
 
     while (this.frameQueue.length < SEEK_MIN_BUFFER && Date.now() - startTime < bufferTimeout) {
-      await new Promise(r => setTimeout(r, 50));
+      await new Promise(r => setTimeout(r, 20));
       if (this.ffmpegDone && this.frameQueue.length === 0) {
         throw new Error('ffmpeg failed to produce audio data after seek');
       }
-      // If we have ANY frames and ffmpeg is done, start immediately
       if (this.ffmpegDone && this.frameQueue.length > 0) break;
     }
 
@@ -694,7 +746,7 @@ class MusicBot {
       throw new Error('Timeout waiting for audio data after seek');
     }
 
-    console.log(`[MusicBot:${this.channelId}] Seek pipeline ready, ${this.frameQueue.length} frames buffered`);
+    console.log(`[MusicBot:${this.channelId}] Seek pipeline ready in ${Date.now() - startTime}ms, ${this.frameQueue.length} frames buffered`);
 
     this.isPlaybackLoopRunning = true;
     this.nextFrameTime = hrtime.bigint();
@@ -742,7 +794,6 @@ function getBot(channelId) {
 function createBot(channelId, livekitUrl, token, callbackUrl) {
   let bot = activeBots.get(channelId);
   if (bot) {
-    // Update token and callback URL on existing bot
     bot.updateToken(token);
     bot.updateCallbackUrl(callbackUrl);
     return bot;

@@ -9,7 +9,6 @@ async function botRoutes(fastify) {
   // Create a bot instance and connect it to a LiveKit room
   fastify.post('/join', async (request, reply) => {
     const { channelId, livekitUrl, token, callbackUrl } = request.body || {};
-    callbackUrl = "https://api.rendex.app"
     if (!channelId || !livekitUrl || !token || !callbackUrl) {
       return reply.code(400).send({ ok: false, error: 'Missing required fields: channelId, livekitUrl, token, callbackUrl' });
     }
@@ -29,16 +28,15 @@ async function botRoutes(fastify) {
 
   // ── POST /bot/play ──
   // Start playing a track. Auto-joins if not already in room.
-  // Accepts trackUrl (full URL) or videoId (YouTube ID, backwards compat)
+  // Accepts trackUrl (full URL: SoundCloud, Bandcamp, direct audio URL)
   fastify.post('/play', async (request, reply) => {
-    const { channelId, trackUrl, videoId, livekitUrl, token, callbackUrl } = request.body || {};
-    const resolvedUrl = trackUrl || videoId;
+    const { channelId, trackUrl, livekitUrl, token, callbackUrl } = request.body || {};
 
-    if (!channelId || !resolvedUrl) {
-      return reply.code(400).send({ ok: false, error: 'Missing required fields: channelId, trackUrl (or videoId)' });
+    if (!channelId || !trackUrl) {
+      return reply.code(400).send({ ok: false, error: 'Missing required fields: channelId, trackUrl' });
     }
 
-    fastify.log.info(`[/bot/play] channelId=${channelId}, trackUrl=${resolvedUrl}, livekitUrl=${livekitUrl}, callbackUrl=${callbackUrl}, hasToken=${!!token}`);
+    fastify.log.info(`[/bot/play] channelId=${channelId}, trackUrl=${trackUrl}, livekitUrl=${livekitUrl}, callbackUrl=${callbackUrl}, hasToken=${!!token}`);
 
     try {
       let bot = getBot(channelId);
@@ -55,8 +53,8 @@ async function botRoutes(fastify) {
         if (callbackUrl) bot.updateCallbackUrl(callbackUrl);
       }
 
-      await bot.play(resolvedUrl);
-      return { ok: true, channelId, trackUrl: resolvedUrl, status: 'playing' };
+      await bot.play(trackUrl);
+      return { ok: true, channelId, trackUrl: trackUrl, status: 'playing' };
     } catch (error) {
       fastify.log.error(`[/bot/play] Error for ${channelId}:`, error.message);
       // Clean up bot on play failure so next attempt creates fresh instance
@@ -100,7 +98,7 @@ async function botRoutes(fastify) {
   });
 
   // ── POST /bot/seek ──
-  // Seek to a position in the current track
+  // Seek to a position in the current track (fire-and-forget for speed)
   fastify.post('/seek', async (request, reply) => {
     const { channelId, position, trackUrl } = request.body || {};
     if (!channelId || position === undefined || !trackUrl) {
@@ -110,13 +108,12 @@ async function botRoutes(fastify) {
     const bot = getBot(channelId);
     if (!bot) return reply.code(404).send({ ok: false, error: 'Bot not found for this channel', code: 'BOT_NOT_FOUND' });
 
-    try {
-      await bot.seek(Number(position), trackUrl);
-      return { ok: true, channelId, position: bot.getPosition(), status: bot.isPaused ? 'paused' : 'playing' };
-    } catch (error) {
-      fastify.log.error(`[/bot/seek] Error for ${channelId}:`, error.message);
-      return reply.code(500).send({ ok: false, error: error.message, code: 'SEEK_FAILED' });
-    }
+    // Fire-and-forget: respond immediately, seek in background
+    bot.seek(Number(position), trackUrl).catch((error) => {
+      fastify.log.error(`[/bot/seek] Background seek error for ${channelId}:`, error.message);
+    });
+
+    return { ok: true, channelId, position: Number(position), status: bot.isPaused ? 'paused' : 'playing' };
   });
 
   // ── POST /bot/stop ──
