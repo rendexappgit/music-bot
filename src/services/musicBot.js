@@ -72,10 +72,11 @@ class MusicBot {
     this.pauseOffset = 0;
     this._destroyed = false;
 
-    // Cached audio URL — reused for seek so we skip yt-dlp
-    this.currentAudioUrl = null;
-    this.currentTrackUrl = null;
-    this.currentIsHLS = false;
+    // Auto-leave timers
+    this._emptyRoomTimer = null;   // 20s timer when room has no real users
+    this._idleTimer = null;        // Timer when bot is not playing anything
+    this._EMPTY_ROOM_TIMEOUT = 20000; // 20 seconds
+    this._IDLE_TIMEOUT = 30000;       // 30 seconds idle timeout
   }
 
   /**
@@ -153,6 +154,120 @@ class MusicBot {
 
     this.isJoined = true;
     console.log(`[MusicBot:${this.channelId}] Join complete - isJoined: true, isPublished: ${this.isPublished}`);
+
+    // Track participants for auto-leave on empty room
+    this._setupParticipantTracking();
+    // Start idle timer (bot just joined, not playing yet)
+    this._startIdleTimer();
+  }
+
+  /**
+   * Set up participant tracking for auto-leave when room is empty.
+   * Counts non-bot participants; if 0, starts a 20s timer to auto-leave.
+   */
+  _setupParticipantTracking() {
+    if (!this.room) return;
+
+    const checkParticipantCount = () => {
+      if (!this.room || this._destroyed) return;
+      // Count remote participants (all are real users — bot is local)
+      const remoteCount = this.room.remoteParticipants?.size || 0;
+      console.log(`[MusicBot:${this.channelId}] Participant check: ${remoteCount} remote participants`);
+
+      if (remoteCount === 0) {
+        this._startEmptyRoomTimer();
+      } else {
+        this._clearEmptyRoomTimer();
+      }
+    };
+
+    this.room.on(RoomEvent.ParticipantConnected, () => {
+      console.log(`[MusicBot:${this.channelId}] Participant connected`);
+      checkParticipantCount();
+    });
+
+    this.room.on(RoomEvent.ParticipantDisconnected, () => {
+      console.log(`[MusicBot:${this.channelId}] Participant disconnected`);
+      checkParticipantCount();
+    });
+
+    // Initial check
+    checkParticipantCount();
+  }
+
+  /**
+   * Start 20s timer to auto-leave when room is empty (no real users).
+   */
+  _startEmptyRoomTimer() {
+    if (this._emptyRoomTimer || this._destroyed) return;
+    console.log(`[MusicBot:${this.channelId}] Room empty — starting ${this._EMPTY_ROOM_TIMEOUT / 1000}s auto-leave timer`);
+    this._emptyRoomTimer = setTimeout(async () => {
+      if (this._destroyed) return;
+      console.log(`[MusicBot:${this.channelId}] Room still empty after timeout — auto-leaving`);
+      await this._autoLeave('room_empty');
+    }, this._EMPTY_ROOM_TIMEOUT);
+  }
+
+  _clearEmptyRoomTimer() {
+    if (this._emptyRoomTimer) {
+      clearTimeout(this._emptyRoomTimer);
+      this._emptyRoomTimer = null;
+      console.log(`[MusicBot:${this.channelId}] Empty room timer cleared (user joined)`);
+    }
+  }
+
+  /**
+   * Start idle timer — if bot is not playing, auto-leave after timeout.
+   */
+  _startIdleTimer() {
+    this._clearIdleTimer();
+    if (this._destroyed) return;
+    console.log(`[MusicBot:${this.channelId}] Starting idle timer (${this._IDLE_TIMEOUT / 1000}s)`);
+    this._idleTimer = setTimeout(async () => {
+      if (this._destroyed) return;
+      if (!this.isPlaying && !this.isPaused) {
+        console.log(`[MusicBot:${this.channelId}] Idle timeout — auto-leaving`);
+        await this._autoLeave('idle');
+      }
+    }, this._IDLE_TIMEOUT);
+  }
+
+  _clearIdleTimer() {
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+  }
+
+  /**
+   * Auto-leave: stop playback, notify API via callback, then leave and remove self from activeBots.
+   */
+  async _autoLeave(reason) {
+    if (this._destroyed) return;
+    this._stopPlayback();
+
+    // Notify main API so it can update queue state and broadcast
+    if (this.callbackUrl) {
+      try {
+        await fetch(this.callbackUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${config.serviceSecret}`,
+          },
+          body: JSON.stringify({
+            channelId: this.channelId,
+            event: 'bot_auto_left',
+            reason,
+          }),
+        });
+      } catch (err) {
+        console.error(`[MusicBot:${this.channelId}] Auto-leave callback error:`, err.message);
+      }
+    }
+
+    // Remove self from activeBots and disconnect
+    await removeBot(this.channelId);
   }
 
   /**
@@ -160,6 +275,8 @@ class MusicBot {
    */
   async leave() {
     this._destroyed = true;
+    this._clearEmptyRoomTimer();
+    this._clearIdleTimer();
     this._stopPlayback();
 
     if (this.room) {
@@ -203,6 +320,7 @@ class MusicBot {
     }
 
     this._stopPlayback();
+    this._clearIdleTimer(); // Playing now — no idle timeout
 
     this.isPlaying = true;
     this.isPaused = false;
@@ -218,11 +336,6 @@ class MusicBot {
 
       const isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
       console.log(`[MusicBot:${this.channelId}] Audio URL obtained (HLS: ${isHLS})`);
-
-      // Cache for seek reuse
-      this.currentAudioUrl = audioUrl;
-      this.currentTrackUrl = trackUrl;
-      this.currentIsHLS = isHLS;
 
       // Start ffmpeg → PCM frame pipeline
       await this._startPipeline(audioUrl, isHLS);
@@ -457,6 +570,7 @@ class MusicBot {
       console.log(`[MusicBot:${this.channelId}] Track finished (${this.framesPlayed} frames played)`);
       this.isPlaying = false;
       this.isPlaybackLoopRunning = false;
+      this._startIdleTimer(); // Start idle timer — if API doesn't send next track, auto-leave
       this._onTrackEnd();
 
     } else if (bufferSize === 0) {
@@ -489,10 +603,6 @@ class MusicBot {
     this.isPlaying = false;
     this.isPaused = false;
 
-    // Clear cached URL so next play() fetches fresh
-    this.currentAudioUrl = null;
-    this.currentTrackUrl = null;
-    this.currentIsHLS = false;
   }
 
   /**
@@ -560,204 +670,11 @@ class MusicBot {
   }
 
   /**
-   * Seek to a position in seconds.
-   * Uses cached audio URL (skips yt-dlp) + input seeking (-ss before -i) for speed.
-   * Falls back to re-fetching URL if cached one is missing/expired.
-   * @param {number} positionSec - Target position in seconds
-   * @param {string} trackUrl - The track URL (fallback if no cached URL)
-   */
-  async seek(positionSec, trackUrl) {
-    if (!this.isPlaying && !this.isPaused) {
-      throw new Error('Cannot seek: not playing');
-    }
-
-    const seekStart = Date.now();
-    console.log(`[MusicBot:${this.channelId}] Seek to ${positionSec}s`);
-
-    // Stop current pipeline but keep room connection
-    this.isPlaybackLoopRunning = false;
-    if (this.playbackTimeout) {
-      clearTimeout(this.playbackTimeout);
-      this.playbackTimeout = null;
-    }
-    if (this.ffmpegProcess) {
-      try { this.ffmpegProcess.kill('SIGTERM'); } catch {}
-      this.ffmpegProcess = null;
-    }
-    this.frameQueue = [];
-    this.leftoverBuffer = null;
-    this.nextFrameTime = BigInt(0);
-    this.ffmpegDone = false;
-
-    const wasPaused = this.isPaused;
-    this.isPlaying = true;
-    this.isPaused = false;
-    this.playStartTime = Date.now() - (positionSec * 1000);
-    this.pauseOffset = positionSec;
-
-    try {
-      // Use cached audio URL if available (saves ~1.5s yt-dlp call)
-      let audioUrl = this.currentAudioUrl;
-      let isHLS = this.currentIsHLS;
-
-      if (!audioUrl) {
-        console.log(`[MusicBot:${this.channelId}] No cached URL, fetching via yt-dlp...`);
-        audioUrl = await this._getAudioUrl(trackUrl);
-        if (!audioUrl) throw new Error('Could not get audio URL for seek');
-        isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
-        this.currentAudioUrl = audioUrl;
-        this.currentTrackUrl = trackUrl;
-        this.currentIsHLS = isHLS;
-      }
-
-      await this._startPipelineSeek(audioUrl, isHLS, positionSec);
-
-      console.log(`[MusicBot:${this.channelId}] Seek complete in ${Date.now() - seekStart}ms`);
-
-      // If was paused before seek, pause again after pipeline is ready
-      if (wasPaused) {
-        this.isPaused = true;
-        this.isPlaybackLoopRunning = false;
-        this.pauseOffset = positionSec;
-        if (this.playbackTimeout) {
-          clearTimeout(this.playbackTimeout);
-          this.playbackTimeout = null;
-        }
-      }
-    } catch (error) {
-      // If cached URL failed (expired), retry with fresh URL
-      if (this.currentAudioUrl && error.message.includes('audio data')) {
-        console.log(`[MusicBot:${this.channelId}] Cached URL may be expired, retrying with fresh URL...`);
-        this.currentAudioUrl = null;
-        try {
-          const freshUrl = await this._getAudioUrl(trackUrl);
-          if (!freshUrl) throw new Error('Could not get audio URL for seek retry');
-          const isHLS = freshUrl.includes('.m3u8') || freshUrl.includes('m3u8');
-          this.currentAudioUrl = freshUrl;
-          this.currentTrackUrl = trackUrl;
-          this.currentIsHLS = isHLS;
-          await this._startPipelineSeek(freshUrl, isHLS, positionSec);
-          if (wasPaused) {
-            this.isPaused = true;
-            this.isPlaybackLoopRunning = false;
-            this.pauseOffset = positionSec;
-          }
-          return;
-        } catch (retryErr) {
-          console.error(`[MusicBot:${this.channelId}] Seek retry also failed:`, retryErr.message);
-        }
-      }
-      console.error(`[MusicBot:${this.channelId}] Seek error:`, error.message);
-      this.isPlaying = false;
-      throw error;
-    }
-  }
-
-  /**
-   * Start ffmpeg pipeline with seek offset.
-   * Uses input seeking (-ss BEFORE -i) for speed — ffmpeg sends HTTP Range
-   * request and jumps directly to the target position without decoding from start.
-   */
-  async _startPipelineSeek(audioUrl, isHLS = false, offsetSec = 0) {
-    this.ffmpegDone = false;
-    this.frameQueue = [];
-    this.leftoverBuffer = null;
-    this.framesPlayed = 0;
-
-    // -ss BEFORE -i = input seeking (fast, uses HTTP byte-range for HTTPS streams)
-    const args = [];
-
-    if (!isHLS) {
-      args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
-    }
-
-    // Input seeking: -ss before -i
-    args.push('-ss', String(offsetSec), '-i', audioUrl);
-
-    // Output filters and format
-    args.push(
-      '-af', 'bass=g=4:f=200,volume=0.95',
-      '-f', 's16le',
-      '-ar', String(SAMPLE_RATE),
-      '-ac', String(CHANNELS),
-      '-acodec', 'pcm_s16le',
-      '-',
-    );
-
-    this.ffmpegProcess = spawn('ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] });
-
-    let stderrBuf = '';
-
-    this.ffmpegProcess.stdout.on('data', (chunk) => {
-      if (!this.isPlaying && !this.isPaused) return;
-
-      if (this.leftoverBuffer && this.leftoverBuffer.length > 0) {
-        chunk = Buffer.concat([this.leftoverBuffer, chunk]);
-        this.leftoverBuffer = null;
-      }
-
-      let offset = 0;
-      while (offset + FRAME_SIZE_BYTES <= chunk.length) {
-        const frame = chunk.slice(offset, offset + FRAME_SIZE_BYTES);
-        const int16Array = new Int16Array(SAMPLES_PER_FRAME * CHANNELS);
-        for (let i = 0; i < int16Array.length; i++) {
-          int16Array[i] = frame.readInt16LE(i * 2);
-        }
-        this.frameQueue.push(int16Array);
-        offset += FRAME_SIZE_BYTES;
-      }
-
-      if (offset < chunk.length) {
-        this.leftoverBuffer = chunk.slice(offset);
-      }
-    });
-
-    this.ffmpegProcess.stderr.on('data', (data) => {
-      stderrBuf += data.toString();
-    });
-
-    this.ffmpegProcess.on('close', (code) => {
-      this.ffmpegDone = true;
-      this.ffmpegProcess = null;
-      if (code !== 0 && code !== null) {
-        const lastLines = stderrBuf.split('\n').slice(-5).join('\n');
-        console.error(`[MusicBot:${this.channelId}] ffmpeg (seek) exited code ${code}:`, lastLines);
-      }
-    });
-
-    this.ffmpegProcess.on('error', (err) => {
-      console.error(`[MusicBot:${this.channelId}] ffmpeg (seek) spawn error:`, err.message);
-    });
-
-    // Minimal buffer for fastest seek response (~200ms of audio)
-    const SEEK_MIN_BUFFER = 10;
-    const bufferTimeout = 10000;
-    const startTime = Date.now();
-
-    while (this.frameQueue.length < SEEK_MIN_BUFFER && Date.now() - startTime < bufferTimeout) {
-      await new Promise(r => setTimeout(r, 20));
-      if (this.ffmpegDone && this.frameQueue.length === 0) {
-        throw new Error('ffmpeg failed to produce audio data after seek');
-      }
-      if (this.ffmpegDone && this.frameQueue.length > 0) break;
-    }
-
-    if (this.frameQueue.length === 0) {
-      throw new Error('Timeout waiting for audio data after seek');
-    }
-
-    console.log(`[MusicBot:${this.channelId}] Seek pipeline ready in ${Date.now() - startTime}ms, ${this.frameQueue.length} frames buffered`);
-
-    this.isPlaybackLoopRunning = true;
-    this.nextFrameTime = hrtime.bigint();
-    this._scheduleNextFrame();
-  }
-
-  /**
    * Stop playback completely
    */
   async stop() {
     this._stopPlayback();
+    this._startIdleTimer(); // Start idle timer after stopping
   }
 
   /**
