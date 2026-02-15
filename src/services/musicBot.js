@@ -75,6 +75,8 @@ class MusicBot {
     // Auto-leave timers
     this._emptyRoomTimer = null;   // 20s timer when room has no real users
     this._idleTimer = null;        // Timer when bot is not playing anything
+    this._emptyRoomTimerCancelled = false; // Flag to prevent race condition
+    this._idleTimerCancelled = false;      // Flag to prevent race condition
     this._EMPTY_ROOM_TIMEOUT = 20000; // 20 seconds
     this._IDLE_TIMEOUT = 30000;       // 30 seconds idle timeout
   }
@@ -200,9 +202,17 @@ class MusicBot {
    */
   _startEmptyRoomTimer() {
     if (this._emptyRoomTimer || this._destroyed) return;
+    this._emptyRoomTimerCancelled = false;
     console.log(`[MusicBot:${this.channelId}] Room empty — starting ${this._EMPTY_ROOM_TIMEOUT / 1000}s auto-leave timer`);
     this._emptyRoomTimer = setTimeout(async () => {
-      if (this._destroyed) return;
+      if (this._destroyed || this._emptyRoomTimerCancelled) return;
+      // Double-check: room still empty?
+      const remoteCount = this.room?.remoteParticipants?.size || 0;
+      if (remoteCount > 0) {
+        console.log(`[MusicBot:${this.channelId}] Timer fired but room has ${remoteCount} participants — skipping auto-leave`);
+        this._emptyRoomTimer = null;
+        return;
+      }
       console.log(`[MusicBot:${this.channelId}] Room still empty after timeout — auto-leaving`);
       await this._autoLeave('room_empty');
     }, this._EMPTY_ROOM_TIMEOUT);
@@ -212,6 +222,7 @@ class MusicBot {
     if (this._emptyRoomTimer) {
       clearTimeout(this._emptyRoomTimer);
       this._emptyRoomTimer = null;
+      this._emptyRoomTimerCancelled = true;
       console.log(`[MusicBot:${this.channelId}] Empty room timer cleared (user joined)`);
     }
   }
@@ -222,9 +233,10 @@ class MusicBot {
   _startIdleTimer() {
     this._clearIdleTimer();
     if (this._destroyed) return;
+    this._idleTimerCancelled = false;
     console.log(`[MusicBot:${this.channelId}] Starting idle timer (${this._IDLE_TIMEOUT / 1000}s)`);
     this._idleTimer = setTimeout(async () => {
-      if (this._destroyed) return;
+      if (this._destroyed || this._idleTimerCancelled) return;
       if (!this.isPlaying && !this.isPaused) {
         console.log(`[MusicBot:${this.channelId}] Idle timeout — auto-leaving`);
         await this._autoLeave('idle');
@@ -236,6 +248,7 @@ class MusicBot {
     if (this._idleTimer) {
       clearTimeout(this._idleTimer);
       this._idleTimer = null;
+      this._idleTimerCancelled = true;
     }
   }
 
