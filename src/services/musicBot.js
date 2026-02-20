@@ -425,8 +425,10 @@ class MusicBot {
   _isDirectAudioUrl(url) {
     if (!url || !url.startsWith('http')) return false;
     const lower = url.toLowerCase();
-    return lower.endsWith('.mp3') || lower.endsWith('.wav') || lower.endsWith('.ogg')
-      || lower.endsWith('.m4a') || lower.endsWith('.flac') || lower.endsWith('.opus')
+    // Strip query string for extension check
+    const pathOnly = lower.split('?')[0];
+    return pathOnly.endsWith('.mp3') || pathOnly.endsWith('.wav') || pathOnly.endsWith('.ogg')
+      || pathOnly.endsWith('.m4a') || pathOnly.endsWith('.flac') || pathOnly.endsWith('.opus')
       || lower.includes('/audio/') || lower.includes('r2.dev');
   }
 
