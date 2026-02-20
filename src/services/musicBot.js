@@ -325,7 +325,7 @@ class MusicBot {
    * Play a track using yt-dlp/direct URL + ffmpeg → PCM → AudioFrame pipeline
    * @param {string} trackUrl - Full URL (SoundCloud, Bandcamp, etc.) or direct audio URL
    */
-  async play(trackUrl) {
+  async play(trackUrl, httpHeaders) {
     console.log(`[MusicBot:${this.channelId}] Play: ${trackUrl}`);
 
     if (!this.isJoined) {
@@ -351,7 +351,7 @@ class MusicBot {
       console.log(`[MusicBot:${this.channelId}] Audio URL obtained (HLS: ${isHLS})`);
 
       // Start ffmpeg → PCM frame pipeline
-      await this._startPipeline(audioUrl, isHLS);
+      await this._startPipeline(audioUrl, isHLS, httpHeaders || null);
     } catch (error) {
       console.error(`[MusicBot:${this.channelId}] Play error:`, error.message);
       this.isPlaying = false;
@@ -436,7 +436,7 @@ class MusicBot {
    * Start ffmpeg process that decodes audio to raw s16le PCM,
    * then feed PCM frames into LiveKit AudioSource via captureFrame().
    */
-  async _startPipeline(audioUrl, isHLS = false) {
+  async _startPipeline(audioUrl, isHLS = false, httpHeaders = null) {
     this.ffmpegDone = false;
     this.frameQueue = [];
     this.leftoverBuffer = null;
@@ -445,9 +445,19 @@ class MusicBot {
     // Spawn ffmpeg to produce raw s16le PCM at 48kHz stereo
     // Bass boost: +4dB below 200Hz to compensate for opus/webm low-end loss
     // -reconnect flags for direct HTTPS streams; HLS (SoundCloud) handles reconnection itself
+
+    // Build custom HTTP headers for ffmpeg (e.g. RapidAPI MP3 CDN requires X-RUN header)
+    const headerArgs = [];
+    if (httpHeaders && typeof httpHeaders === 'object') {
+      const headerStr = Object.entries(httpHeaders)
+        .map(([k, v]) => `${k}: ${v}\r\n`)
+        .join('');
+      if (headerStr) headerArgs.push('-headers', headerStr);
+    }
+
     const inputArgs = isHLS
-      ? ['-i', audioUrl]
-      : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-i', audioUrl];
+      ? [...headerArgs, '-i', audioUrl]
+      : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', ...headerArgs, '-i', audioUrl];
 
     this.ffmpegProcess = spawn('ffmpeg', [
       ...inputArgs,

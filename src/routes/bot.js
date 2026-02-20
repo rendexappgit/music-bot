@@ -30,7 +30,7 @@ async function botRoutes(fastify) {
   // Start playing a track. Auto-joins if not already in room.
   // Accepts trackUrl (full URL: SoundCloud, Bandcamp, direct audio URL)
   fastify.post('/play', async (request, reply) => {
-    const { channelId, trackUrl, livekitUrl, token, callbackUrl } = request.body || {};
+    const { channelId, trackUrl, livekitUrl, token, callbackUrl, httpHeaders } = request.body || {};
 
     if (!channelId || !trackUrl) {
       return reply.code(400).send({ ok: false, error: 'Missing required fields: channelId, trackUrl' });
@@ -53,7 +53,7 @@ async function botRoutes(fastify) {
         if (callbackUrl) bot.updateCallbackUrl(callbackUrl);
       }
 
-      await bot.play(trackUrl);
+      await bot.play(trackUrl, httpHeaders || null);
       return { ok: true, channelId, trackUrl: trackUrl, status: 'playing' };
     } catch (error) {
       fastify.log.error(`[/bot/play] Error for ${channelId}:`, error.message);
