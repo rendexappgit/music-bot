@@ -159,8 +159,6 @@ class MusicBot {
 
     // Track participants for auto-leave on empty room
     this._setupParticipantTracking();
-    // Start idle timer (bot just joined, not playing yet)
-    this._startIdleTimer();
   }
 
   /**
@@ -237,10 +235,16 @@ class MusicBot {
     console.log(`[MusicBot:${this.channelId}] Starting idle timer (${this._IDLE_TIMEOUT / 1000}s)`);
     this._idleTimer = setTimeout(async () => {
       if (this._destroyed || this._idleTimerCancelled) return;
-      if (!this.isPlaying && !this.isPaused) {
-        console.log(`[MusicBot:${this.channelId}] Idle timeout — auto-leaving`);
-        await this._autoLeave('idle');
+      // Check every possible sign of activity before leaving
+      const isBusy = this.isPlaying || this.isPaused
+        || (this.frameQueue && this.frameQueue.length > 0)
+        || this.ffmpegProcess !== null;
+      if (isBusy) {
+        console.log(`[MusicBot:${this.channelId}] Idle timer fired but bot is busy (playing=${this.isPlaying}, paused=${this.isPaused}, buffer=${this.frameQueue?.length || 0}, ffmpeg=${!!this.ffmpegProcess}) — skipping`);
+        return;
       }
+      console.log(`[MusicBot:${this.channelId}] Idle timeout — auto-leaving`);
+      await this._autoLeave('idle');
     }, this._IDLE_TIMEOUT);
   }
 
