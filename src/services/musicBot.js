@@ -19,6 +19,19 @@ const { Room, RoomEvent, LocalAudioTrack, AudioSource, AudioFrame, TrackPublishO
 
 const config = require('../config');
 
+// Track URLs come from end users: only public https hosts may reach yt-dlp/ffmpeg.
+// ponytail: hostname check only; a public name resolving to a private IP (DNS rebinding) still passes,
+// add a resolve-and-check step if the bot ever runs next to sensitive internal services.
+function isSafeRemoteUrl(value) {
+  let u;
+  try { u = new URL(value); } catch { return false; }
+  if (u.protocol !== 'https:' || u.username || u.password) return false;
+  const host = u.hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return false;
+  if (/^[\d.]+$/.test(host) || host.includes(':') || host.startsWith('[')) return false; // IP literals
+  return true;
+}
+
 // Audio settings (48kHz stereo — LiveKit standard)
 const SAMPLE_RATE = 48000;
 const CHANNELS = 2;
@@ -332,6 +345,10 @@ class MusicBot {
   async play(trackUrl, httpHeaders) {
     console.log(`[MusicBot:${this.channelId}] Play: ${trackUrl}`);
 
+    if (!isSafeRemoteUrl(trackUrl)) {
+      throw new Error('Track URL not allowed');
+    }
+
     if (!this.isJoined) {
       await this.join();
     }
@@ -350,6 +367,7 @@ class MusicBot {
       console.log(`[MusicBot:${this.channelId}] Getting audio URL via yt-dlp... (direct: ${isDirectHTTPS})`);
       const audioUrl = await this._getAudioUrl(trackUrl);
       if (!audioUrl) throw new Error('Could not get audio URL');
+      if (!isSafeRemoteUrl(audioUrl)) throw new Error('Audio URL not allowed');
 
       const isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
       console.log(`[MusicBot:${this.channelId}] Audio URL obtained (HLS: ${isHLS})`);
@@ -383,7 +401,7 @@ class MusicBot {
         '--no-check-certificates',
       ];
 
-      args.push(trackUrl);
+      args.push('--', trackUrl);
 
       const proc = spawn('yt-dlp', args);
 
@@ -459,9 +477,11 @@ class MusicBot {
       if (headerStr) headerArgs.push('-headers', headerStr);
     }
 
+    // Restrict protocols so playlists/redirects cannot pull file:, concat:, http: internal targets etc.
+    const protocolArgs = ['-protocol_whitelist', 'https,tls,tcp,crypto'];
     const inputArgs = isHLS
-      ? [...headerArgs, '-i', audioUrl]
-      : ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', ...headerArgs, '-i', audioUrl];
+      ? [...protocolArgs, ...headerArgs, '-i', audioUrl]
+      : [...protocolArgs, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', ...headerArgs, '-i', audioUrl];
 
     this.ffmpegProcess = spawn('ffmpeg', [
       ...inputArgs,
