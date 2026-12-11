@@ -18,19 +18,8 @@ const { hrtime } = require('process');
 const { Room, RoomEvent, LocalAudioTrack, AudioSource, AudioFrame, TrackPublishOptions, TrackSource } = require('@livekit/rtc-node');
 
 const config = require('../config');
-
-// Track URLs come from end users: only public https hosts may reach yt-dlp/ffmpeg.
-// ponytail: hostname check only; a public name resolving to a private IP (DNS rebinding) still passes,
-// add a resolve-and-check step if the bot ever runs next to sensitive internal services.
-function isSafeRemoteUrl(value) {
-  let u;
-  try { u = new URL(value); } catch { return false; }
-  if (u.protocol !== 'https:' || u.username || u.password) return false;
-  const host = u.hostname.toLowerCase();
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return false;
-  if (/^[\d.]+$/.test(host) || host.includes(':') || host.startsWith('[')) return false; // IP literals
-  return true;
-}
+// Track URLs come from end users: see urlSafety.js for the SSRF guards.
+const { YTDLP_EXTRACTORS, isSafeRemoteUrl, isExtractorUrl, assertPublicHost, openPublicStream } = require('./urlSafety');
 
 // Audio settings (48kHz stereo — LiveKit standard)
 const SAMPLE_RATE = 48000;
@@ -345,7 +334,9 @@ class MusicBot {
   async play(trackUrl, httpHeaders) {
     console.log(`[MusicBot:${this.channelId}] Play: ${trackUrl}`);
 
-    if (!isSafeRemoteUrl(trackUrl)) {
+    // Direct audio files are fetched by us (guarded); anything else must be a supported yt-dlp source.
+    const isDirect = this._isDirectAudioUrl(trackUrl);
+    if (!(isDirect ? isSafeRemoteUrl(trackUrl) : isExtractorUrl(trackUrl))) {
       throw new Error('Track URL not allowed');
     }
 
@@ -362,18 +353,25 @@ class MusicBot {
     this.pauseOffset = 0;
 
     try {
-      // Get audio URL via yt-dlp
-      const isDirectHTTPS = !trackUrl.includes('soundcloud.com');
-      console.log(`[MusicBot:${this.channelId}] Getting audio URL via yt-dlp... (direct: ${isDirectHTTPS})`);
-      const audioUrl = await this._getAudioUrl(trackUrl);
-      if (!audioUrl) throw new Error('Could not get audio URL');
-      if (!isSafeRemoteUrl(audioUrl)) throw new Error('Audio URL not allowed');
+      let audioUrl = trackUrl;
+      let inputStream = null;
+      if (isDirect) {
+        // Fetched here, not by ffmpeg: every redirect hop is re-validated and only public IPs are dialed
+        inputStream = await openPublicStream(trackUrl, httpHeaders || null);
+      } else {
+        console.log(`[MusicBot:${this.channelId}] Getting audio URL via yt-dlp...`);
+        audioUrl = await this._getAudioUrl(trackUrl);
+        if (!audioUrl) throw new Error('Could not get audio URL');
+        if (!isSafeRemoteUrl(audioUrl)) throw new Error('Audio URL not allowed');
+        // ffmpeg fetches extractor output itself (HLS needs it); the host must at least resolve publicly
+        await assertPublicHost(audioUrl);
+      }
 
-      const isHLS = audioUrl.includes('.m3u8') || audioUrl.includes('m3u8');
-      console.log(`[MusicBot:${this.channelId}] Audio URL obtained (HLS: ${isHLS})`);
+      const isHLS = !inputStream && audioUrl.includes('m3u8');
+      console.log(`[MusicBot:${this.channelId}] Audio URL obtained (direct: ${isDirect}, HLS: ${isHLS})`);
 
       // Start ffmpeg → PCM frame pipeline
-      await this._startPipeline(audioUrl, isHLS, httpHeaders || null);
+      await this._startPipeline(audioUrl, isHLS, httpHeaders || null, inputStream);
     } catch (error) {
       console.error(`[MusicBot:${this.channelId}] Play error:`, error.message);
       this.isPlaying = false;
@@ -382,23 +380,18 @@ class MusicBot {
   }
 
   /**
-   * Get audio stream URL via yt-dlp (SoundCloud, Bandcamp, etc.)
-   * For direct URLs (uploaded MP3s, R2 links), returns the URL directly.
-   * @param {string} trackUrl - Full URL (SoundCloud, Bandcamp, or direct audio URL)
+   * Get audio stream URL via yt-dlp (SoundCloud, YouTube, Bandcamp page URLs only — direct URLs never get here)
+   * @param {string} trackUrl - Page URL already checked by isExtractorUrl()
    */
   _getAudioUrl(trackUrl) {
-    // Direct audio URL (uploaded MP3, R2 CDN link) — skip yt-dlp
-    if (this._isDirectAudioUrl(trackUrl)) {
-      return Promise.resolve(trackUrl);
-    }
-
     return new Promise((resolve, reject) => {
       const args = [
         '-f', 'bestaudio',
         '-g',
         '--no-playlist',
         '--no-warnings',
-        '--no-check-certificates',
+        // No generic extractor: a redirect to an arbitrary/internal host can't be fetched
+        '--use-extractors', YTDLP_EXTRACTORS,
       ];
 
       args.push('--', trackUrl);
@@ -458,7 +451,7 @@ class MusicBot {
    * Start ffmpeg process that decodes audio to raw s16le PCM,
    * then feed PCM frames into LiveKit AudioSource via captureFrame().
    */
-  async _startPipeline(audioUrl, isHLS = false, httpHeaders = null) {
+  async _startPipeline(audioUrl, isHLS = false, httpHeaders = null, inputStream = null) {
     this.ffmpegDone = false;
     this.frameQueue = [];
     this.leftoverBuffer = null;
@@ -479,9 +472,12 @@ class MusicBot {
 
     // Restrict protocols so playlists/redirects cannot pull file:, concat:, http: internal targets etc.
     const protocolArgs = ['-protocol_whitelist', 'https,tls,tcp,crypto'];
-    const inputArgs = isHLS
-      ? [...protocolArgs, ...headerArgs, '-i', audioUrl]
-      : [...protocolArgs, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', ...headerArgs, '-i', audioUrl];
+    // Direct URLs arrive as an already-validated stream on stdin; headers were sent by openPublicStream
+    const inputArgs = inputStream
+      ? ['-protocol_whitelist', 'pipe', '-i', 'pipe:0']
+      : isHLS
+        ? [...protocolArgs, ...headerArgs, '-i', audioUrl]
+        : [...protocolArgs, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', ...headerArgs, '-i', audioUrl];
 
     this.ffmpegProcess = spawn('ffmpeg', [
       ...inputArgs,
@@ -492,6 +488,15 @@ class MusicBot {
       '-acodec', 'pcm_s16le',
       '-',
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
+
+    if (inputStream) {
+      this.ffmpegProcess.stdin.on('error', () => {}); // EPIPE when ffmpeg is killed mid-stream
+      inputStream.on('error', (err) => console.error(`[MusicBot:${this.channelId}] Audio fetch error:`, err.message));
+      inputStream.pipe(this.ffmpegProcess.stdin);
+      const proc = this.ffmpegProcess;
+      proc.on('close', () => inputStream.destroy());
+      proc.on('error', () => inputStream.destroy());
+    }
 
     let stderrBuf = '';
 
