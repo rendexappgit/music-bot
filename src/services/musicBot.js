@@ -57,6 +57,7 @@ function setOwnKeyIndex(room, identity, keyIndex) {
   const roomHandle = room.e2eeManager.roomHandle;
   const e2ee = (message) => FfiClient.instance.request({ message: { case: 'e2ee', value: create(E2eeRequestSchema, { roomHandle, message }) } });
   const res = e2ee({ case: 'managerGetFrameCryptors', value: {} });
+  console.log(`[MusicBot] E2EE slot ${keyIndex}; cryptors:`, res.message.value.frameCryptors.map((c) => `${c.participantIdentity}/${c.trackSid}/k${c.keyIndex}/${c.enabled ? 'on' : 'off'}`).join(' '));
   for (const c of res.message.value.frameCryptors) {
     if (c.participantIdentity !== identity || !c.trackSid) continue;
     e2ee({ case: 'cryptorSetKeyIndex', value: create(FrameCryptorSetKeyIndexRequestSchema, { participantIdentity: identity, trackSid: c.trackSid, keyIndex }) });
@@ -79,10 +80,20 @@ async function startRoomE2EE(room, send) {
     send,
     onKey: (key, epoch) => {
       slot = keyIndex(epoch);
+      console.log(`[MusicBot] E2EE key epoch ${epoch} -> slot ${slot}`);
       room.e2eeManager.keyProvider.setSharedKey(new TextEncoder().encode(toHex(key)), slot);
       applySlot();
     },
   });
+  // Diagnostics: the native side's per-participant encryption state (OK, MISSING_KEY, ENCRYPTION_FAILED, ...)
+  const STATES = ['NEW', 'OK', 'ENCRYPTION_FAILED', 'DECRYPTION_FAILED', 'MISSING_KEY', 'KEY_RATCHETED', 'INTERNAL_ERROR'];
+  const onFfi = (ev) => {
+    const re = ev.message.case === 'roomEvent' && ev.message.value;
+    if (!re || re.roomHandle !== room.e2eeManager.roomHandle || re.message.case !== 'e2eeStateChanged') return;
+    console.log(`[MusicBot] E2EE state ${re.message.value.participantIdentity}: ${STATES[re.message.value.state] ?? re.message.value.state}`);
+  };
+  FfiClient.instance.on('ffi_event', onFfi);
+  room.once(RoomEvent.Disconnected, () => FfiClient.instance.off('ffi_event', onFfi));
   room.on(RoomEvent.ParticipantConnected, (p) => s.participantJoined(p.identity))
     .on(RoomEvent.ParticipantDisconnected, (p) => s.participantLeft(p.identity))
     .on(RoomEvent.LocalTrackPublished, applySlot);
