@@ -12,7 +12,8 @@
 //  - A participant leaves: the leader creates a new key (epoch + 1) for those who remain (forward secrecy).
 //  - Races (two empty-room creators, two leaders rotating at once) converge on the best (epoch, origin).
 // The fingerprint covers the key and every participant's ephemeral public key: a server swapping keys
-// (MITM) makes it differ between the people comparing it.
+// (MITM) makes it differ between the people comparing it. pairCode(peer) is the same check for two people only
+// (both see the same digits unless someone in between swapped either party's public key).
 import { x25519 } from '@noble/curves/ed25519.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -42,10 +43,11 @@ export class E2EESession {
    * @param {(payload: object, to?: string) => void} o.send   broadcast to the room, or to one identity
    * @param {(key: Uint8Array, epoch: number) => void} o.onKey  a new room key to install (slot keyIndex(epoch))
    * @param {(fp: string|null) => void} [o.onFingerprint]
+   * @param {(codes: Record<string, string|null>) => void} [o.onPeers]  pairCodes() changed
    * @param {(n: number) => Uint8Array} [o.randomBytes]  CSPRNG (RN: expo-crypto getRandomBytes)
    */
-  constructor({ room, identity, send, onKey, onFingerprint = () => {}, randomBytes = defaultRandom, retryMs = 3000, maxRetries = 3 }) {
-    Object.assign(this, { room, identity, sendFn: send, onKey, onFingerprint, randomBytes, retryMs, maxRetries });
+  constructor({ room, identity, send, onKey, onFingerprint = () => {}, onPeers = () => {}, randomBytes = defaultRandom, retryMs = 3000, maxRetries = 3 }) {
+    Object.assign(this, { room, identity, sendFn: send, onKey, onFingerprint, onPeers, randomBytes, retryMs, maxRetries });
     this.priv = randomBytes(32);
     this.pub = bytesToHex(x25519.getPublicKey(this.priv));
     this.peers = new Map(); // identity -> { pub, keyId, sent }
@@ -54,6 +56,7 @@ export class E2EESession {
     this.timer = null;
     this.tries = 0;
     this.lastFp = null;
+    this.lastPairs = '{}';
     this.stopped = false;
   }
 
@@ -229,8 +232,31 @@ export class E2EESession {
     return h.slice(0, 20).match(/.{4}/g).join(' ');
   }
 
+  /** Per-peer code (30 digits, 6 groups of 5) to read aloud with that one person; null until their pub is known. */
+  pairCode(peer) {
+    const p = this.peers.get(peer);
+    if (!p?.pub) return null;
+    const pair = [[this.identity, this.pub], [peer, p.pub]].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flat();
+    const h = sha256(utf8ToBytes(JSON.stringify(['rendex-e2ee-pair-v1', this.room, ...pair])));
+    const v = new DataView(h.buffer, h.byteOffset);
+    const groups = [];
+    for (let i = 0; i < 24; i += 4) groups.push(String(v.getUint32(i) % 100000).padStart(5, '0'));
+    return groups.join(' ');
+  }
+
+  /** identity -> pairCode for every peer in the room. */
+  pairCodes() {
+    return Object.fromEntries([...this.peers.keys()].map((id) => [id, this.pairCode(id)]));
+  }
+
   emitFp() {
     const fp = this.fingerprint();
     if (fp !== this.lastFp) this.onFingerprint((this.lastFp = fp));
+    const codes = this.pairCodes();
+    const json = JSON.stringify(codes);
+    if (json !== this.lastPairs) {
+      this.lastPairs = json;
+      this.onPeers(codes);
+    }
   }
 }
