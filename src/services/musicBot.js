@@ -43,7 +43,9 @@ const activeBots = new Map();
 // 'LKFrameEncryptionKey', like the web's string keys), slot epoch % 16, no ratcheting. Same as @rendex/sdk/voice.
 const E2EE_OPTIONS = {
   encryptionType: EncryptionType.GCM,
-  keyProviderOptions: { ratchetSalt: new TextEncoder().encode('LKFrameEncryptionKey'), ratchetWindowSize: 0, failureTolerance: -1 },
+  // A sharedKey here is what puts the native key provider in shared-key mode (else setSharedKey keys are never used:
+  // MISSING_KEY). It is a random placeholder in slot 0 that nobody else has; the agreed room key goes in its own slot.
+  keyProviderOptions: { sharedKey: new Uint8Array(require('crypto').randomBytes(32)), ratchetSalt: new TextEncoder().encode('LKFrameEncryptionKey'), ratchetWindowSize: 0, failureTolerance: -1 },
 };
 
 // rtc-node 0.12's FrameCryptor.setKeyIndex leaves out trackSid, which the FFI requires ("required field not set"):
