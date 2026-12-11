@@ -1,0 +1,3 @@
+# Used only if Dokploy builds with Nixpacks instead of the Dockerfile: the bot needs ffmpeg and yt-dlp on PATH.
+[phases.setup]
+nixPkgs = ["...", "ffmpeg", "yt-dlp"]

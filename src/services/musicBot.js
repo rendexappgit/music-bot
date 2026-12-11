@@ -46,6 +46,23 @@ const E2EE_OPTIONS = {
   keyProviderOptions: { ratchetSalt: new TextEncoder().encode('LKFrameEncryptionKey'), ratchetWindowSize: 0, failureTolerance: -1 },
 };
 
+// rtc-node 0.12's FrameCryptor.setKeyIndex leaves out trackSid, which the FFI requires ("required field not set"):
+// list the cryptors and send the request ourselves. Same module instances as the package (absolute paths).
+const LK_DIST = require('path').dirname(require.resolve('@livekit/rtc-node'));
+const { FfiClient } = require(`${LK_DIST}/ffi_client.cjs`);
+const { E2eeRequestSchema, FrameCryptorSetKeyIndexRequestSchema } = require(`${LK_DIST}/proto/e2ee_pb.cjs`);
+const { create } = require(require.resolve('@bufbuild/protobuf', { paths: [LK_DIST] }));
+
+function setOwnKeyIndex(room, identity, keyIndex) {
+  const roomHandle = room.e2eeManager.roomHandle;
+  const e2ee = (message) => FfiClient.instance.request({ message: { case: 'e2ee', value: create(E2eeRequestSchema, { roomHandle, message }) } });
+  const res = e2ee({ case: 'managerGetFrameCryptors', value: {} });
+  for (const c of res.message.value.frameCryptors) {
+    if (c.participantIdentity !== identity || !c.trackSid) continue;
+    e2ee({ case: 'cryptorSetKeyIndex', value: create(FrameCryptorSetKeyIndexRequestSchema, { participantIdentity: identity, trackSid: c.trackSid, keyIndex }) });
+  }
+}
+
 async function startRoomE2EE(room, send) {
   const { E2EESession, keyIndex, toHex } = await import('../e2ee.mjs');
   const identity = room.localParticipant.identity;
@@ -53,7 +70,7 @@ async function startRoomE2EE(room, send) {
   // Our track encrypts with the newest key (the slot is per participant; re-applied once the track is published)
   const applySlot = () => {
     if (slot === null) return;
-    room.e2eeManager.frameCryptors().find((c) => c.participantIdentity === identity)?.setKeyIndex(slot);
+    try { setOwnKeyIndex(room, identity, slot); } catch (err) { console.error('[MusicBot] E2EE key index:', err.message); }
   };
   const s = new E2EESession({
     room: room.name,
