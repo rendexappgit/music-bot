@@ -58,6 +58,7 @@ async function startRoomE2EE(room, send) {
   const s = new E2EESession({
     room: room.name,
     identity,
+    randomBytes: (n) => new Uint8Array(require('crypto').randomBytes(n)), // Node < 19 has no globalThis.crypto
     send,
     onKey: (key, epoch) => {
       slot = keyIndex(epoch);
