@@ -28,7 +28,7 @@ async function botRoutes(fastify) {
 
   // ── POST /bot/play ──
   // Start playing a track. Auto-joins if not already in room.
-  // Accepts trackUrl (full URL: SoundCloud, Bandcamp, direct audio URL)
+  // Accepts trackUrl (full URL: YouTube, Bandcamp, direct audio URL)
   fastify.post('/play', async (request, reply) => {
     const { channelId, trackUrl, livekitUrl, token, callbackUrl, httpHeaders, e2ee } = request.body || {};
 

@@ -1,7 +1,7 @@
 /**
  * SSRF guards for user-supplied track URLs.
  *
- * - Page URLs (SoundCloud/YouTube/Bandcamp) go to yt-dlp, limited to those hosts and extractors.
+ * - Page URLs (YouTube/Bandcamp) go to yt-dlp, limited to those hosts and extractors.
  * - Direct audio URLs are fetched here (not by ffmpeg) so every hop, redirects included,
  *   is https and connects only to public IPs (checked at connect time, so DNS rebinding is covered too).
  */
@@ -11,9 +11,9 @@ const net = require('net');
 const https = require('https');
 
 // What the API's music search/queue produces (api/src/websocket/handlers.js handleMusicPlay).
-const EXTRACTOR_HOSTS = ['soundcloud.com', 'youtube.com', 'youtu.be', 'bandcamp.com'];
+const EXTRACTOR_HOSTS = ['youtube.com', 'youtu.be', 'bandcamp.com'];
 // yt-dlp --use-extractors value: never the generic extractor, so a redirect to an arbitrary host isn't fetched.
-const YTDLP_EXTRACTORS = 'soundcloud.*,youtube.*,bandcamp.*';
+const YTDLP_EXTRACTORS = 'youtube.*,bandcamp.*';
 const MAX_REDIRECTS = 5;
 
 const blocked = new net.BlockList();
@@ -93,13 +93,12 @@ module.exports = { YTDLP_EXTRACTORS, isSafeRemoteUrl, isExtractorUrl, isPrivateI
 // Self-check (no network): node src/services/urlSafety.js
 if (require.main === module) {
   const assert = require('assert');
-  assert(isExtractorUrl('https://soundcloud.com/a/b'));
-  assert(isExtractorUrl('https://m.soundcloud.com/a/b'));
+  assert(!isExtractorUrl('https://soundcloud.com/a/b')); // dropped: DRM
   assert(isExtractorUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'));
   assert(isExtractorUrl('https://artist.bandcamp.com/track/x'));
-  assert(!isExtractorUrl('https://evilsoundcloud.com/a'));
-  assert(!isExtractorUrl('https://soundcloud.com.evil.com/a'));
-  assert(!isExtractorUrl('http://soundcloud.com/a'));
+  assert(!isExtractorUrl('https://evilyoutube.com/a'));
+  assert(!isExtractorUrl('https://youtube.com.evil.com/a'));
+  assert(!isExtractorUrl('http://www.youtube.com/watch?v=dQw4w9WgXcQ'));
   assert(!isExtractorUrl('https://example.com/page'));
   assert(isSafeRemoteUrl('https://cdn.example.com/a.mp3'));
   for (const bad of ['http://cdn.example.com/a.mp3', 'https://169.254.169.254/latest', 'https://2130706433/',

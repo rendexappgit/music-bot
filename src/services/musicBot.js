@@ -419,7 +419,7 @@ class MusicBot {
 
   /**
    * Play a track using yt-dlp/direct URL + ffmpeg → PCM → AudioFrame pipeline
-   * @param {string} trackUrl - Full URL (SoundCloud, Bandcamp, etc.) or direct audio URL
+   * @param {string} trackUrl - Full URL (YouTube, Bandcamp) or direct audio URL
    */
   async play(trackUrl, httpHeaders) {
     console.log(`[MusicBot:${this.channelId}] Play: ${trackUrl}`);
@@ -470,7 +470,7 @@ class MusicBot {
   }
 
   /**
-   * Get audio stream URL via yt-dlp (SoundCloud, YouTube, Bandcamp page URLs only — direct URLs never get here)
+   * Get audio stream URL via yt-dlp (YouTube, Bandcamp page URLs only — direct URLs never get here)
    * @param {string} trackUrl - Page URL already checked by isExtractorUrl()
    */
   _getAudioUrl(trackUrl) {
@@ -550,7 +550,7 @@ class MusicBot {
 
     // Spawn ffmpeg to produce raw s16le PCM at 48kHz stereo
     // Bass boost: +4dB below 200Hz to compensate for opus/webm low-end loss
-    // -reconnect flags for direct HTTPS streams; HLS (SoundCloud) handles reconnection itself
+    // -reconnect flags for direct HTTPS streams; HLS handles reconnection itself
 
     // Build custom HTTP headers for ffmpeg (e.g. RapidAPI MP3 CDN requires X-RUN header)
     const headerArgs = [];
