@@ -509,7 +509,8 @@ class MusicBot {
         clearTimeout(timeout);
         if (code !== 0) {
           console.error(`[MusicBot:${this.channelId}] yt-dlp error:`, stderr.trim());
-          reject(new Error(`yt-dlp exited with code ${code}`));
+          // A code the API passes on to the app (shown as a readable message)
+          reject(new Error(/DRM protected/i.test(stderr) ? 'SONG_DRM_PROTECTED' : `yt-dlp exited with code ${code}`));
         } else {
           resolve(stdout.trim());
         }
