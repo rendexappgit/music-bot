@@ -28,7 +28,11 @@ export const toHex = bytesToHex;
 const HEX64 = /^[0-9a-f]{64}$/;
 const MAX_EPOCH = 2 ** 31;
 const MAX_PENDING_IDS = 64;
+// A key/announcement may be at most this many epochs ahead of ours: a participant pushing the epoch to
+// MAX_EPOCH would make every later rotation invalid (room split, no new key after it leaves)
+const MAX_EPOCH_STEP = 64;
 const isEpoch = (e) => Number.isInteger(e) && e > 0 && e < MAX_EPOCH;
+const inReach = (e, cur) => !cur || e <= cur.epoch + MAX_EPOCH_STEP;
 const isId = (s) => typeof s === 'string' && s.length > 0 && s.length <= 128;
 const same = (a, b) => !!a && !!b && a.epoch === b.epoch && a.origin === b.origin;
 /** a is strictly better than b (null = no key). */
@@ -118,6 +122,7 @@ export class E2EESession {
     if (typeof m.pub !== 'string' || !HEX64.test(m.pub)) return;
     const hasKey = isEpoch(m.epoch) && isId(m.origin);
     if (!hasKey && (m.epoch !== 0 || m.origin !== null)) return;
+    if (hasKey && !inReach(m.epoch, this.cur)) return;
     const isNew = p.pub !== m.pub;
     p.pub = m.pub;
     p.keyId = hasKey ? { epoch: m.epoch, origin: m.origin } : null;
@@ -133,6 +138,9 @@ export class E2EESession {
     const w = m.wraps && typeof m.wraps === 'object' ? m.wraps[this.identity] : null;
     const kid = { epoch: m.epoch, origin: m.origin };
     if (!w || typeof w.n !== 'string' || typeof w.c !== 'string' || !better(kid, this.cur)) return;
+    if (!inReach(m.epoch, this.cur)) return;
+    // Created by someone in the room (the sender, us, or a peer): no made-up origin winning the tie-break
+    if (m.origin !== from && m.origin !== this.identity && !this.peers.has(m.origin)) return;
     if (p.pub && p.pub !== m.pub) return; // not the key it announced: stale, or someone in between
     let key;
     try {
