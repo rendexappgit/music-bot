@@ -97,6 +97,23 @@ async function botRoutes(fastify) {
     }
   });
 
+  // ── POST /bot/seek ──
+  fastify.post('/seek', async (request, reply) => {
+    const { channelId, position } = request.body || {};
+    if (!channelId || !Number.isFinite(position) || position < 0) return reply.code(400).send({ ok: false, error: 'Missing channelId or position' });
+
+    const bot = getBot(channelId);
+    if (!bot) return reply.code(404).send({ ok: false, error: 'Bot not found for this channel', code: 'BOT_NOT_FOUND' });
+
+    try {
+      const at = await bot.seek(position);
+      return { ok: true, channelId, position: at, status: bot.isPaused ? 'paused' : 'playing' };
+    } catch (error) {
+      fastify.log.error(`[/bot/seek] Error for ${channelId}:`, error.message);
+      return reply.code(500).send({ ok: false, error: error.message });
+    }
+  });
+
   // ── POST /bot/stop ──
   // Stop playback but keep bot connected
   fastify.post('/stop', async (request, reply) => {

@@ -27,11 +27,12 @@ const CHANNELS = 2;
 const FRAME_DURATION_MS = 20;
 const SAMPLES_PER_FRAME = (SAMPLE_RATE * FRAME_DURATION_MS) / 1000; // 960
 const FRAME_SIZE_BYTES = SAMPLES_PER_FRAME * CHANNELS * 2; // 3840 bytes per frame (16-bit)
-const FRAME_INTERVAL_NS = BigInt(20_000_000); // 20ms in nanoseconds
+// The native AudioSource holds this much audio and paces playout itself: captureFrame() waits while it is full,
+// so frames are fed as fast as it accepts them (a JS timer per 20ms frame let it run dry: gaps, crackles).
+const NATIVE_QUEUE_MS = 200;
 
 // Buffer thresholds
 const MIN_BUFFER_FRAMES = 75;   // ~1.5 seconds — start playback after this many buffered
-const LOW_BUFFER_THRESHOLD = 50; // ~1 second — slow down if below this
 
 // Active bot instances per channel
 const activeBots = new Map();
@@ -150,6 +151,7 @@ class MusicBot {
     this._idleTimerCancelled = false;      // Flag to prevent race condition
     this._EMPTY_ROOM_TIMEOUT = 20000; // 20 seconds
     this._IDLE_TIMEOUT = 30000;       // 30 seconds idle timeout
+    this._PAUSE_TIMEOUT = 5 * 60_000; // paused this long: stop everything and leave the room
   }
 
   /**
@@ -201,7 +203,7 @@ class MusicBot {
 
     try {
       console.log(`[MusicBot:${this.channelId}] Creating AudioSource...`);
-      this.audioSource = new AudioSource(SAMPLE_RATE, CHANNELS);
+      this.audioSource = new AudioSource(SAMPLE_RATE, CHANNELS, NATIVE_QUEUE_MS);
       console.log(`[MusicBot:${this.channelId}] AudioSource created`);
 
       console.log(`[MusicBot:${this.channelId}] Creating LocalAudioTrack...`);
@@ -458,6 +460,7 @@ class MusicBot {
       }
 
       const isHLS = !inputStream && audioUrl.includes('m3u8');
+      this.currentSource = { trackUrl, audioUrl, isDirect, isHLS, httpHeaders: httpHeaders || null };
       console.log(`[MusicBot:${this.channelId}] Audio URL obtained (direct: ${isDirect}, HLS: ${isHLS})`);
 
       // Start ffmpeg → PCM frame pipeline
@@ -542,14 +545,13 @@ class MusicBot {
    * Start ffmpeg process that decodes audio to raw s16le PCM,
    * then feed PCM frames into LiveKit AudioSource via captureFrame().
    */
-  async _startPipeline(audioUrl, isHLS = false, httpHeaders = null, inputStream = null) {
+  async _startPipeline(audioUrl, isHLS = false, httpHeaders = null, inputStream = null, startAt = 0) {
     this.ffmpegDone = false;
     this.frameQueue = [];
     this.leftoverBuffer = null;
     this.framesPlayed = 0;
 
     // Spawn ffmpeg to produce raw s16le PCM at 48kHz stereo
-    // Bass boost: +4dB below 200Hz to compensate for opus/webm low-end loss
     // -reconnect flags for direct HTTPS streams; HLS handles reconnection itself
 
     // Build custom HTTP headers for ffmpeg (e.g. RapidAPI MP3 CDN requires X-RUN header)
@@ -570,9 +572,13 @@ class MusicBot {
         ? [...protocolArgs, ...headerArgs, '-i', audioUrl]
         : [...protocolArgs, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', ...headerArgs, '-i', audioUrl];
 
+    // Seek: an input option, so ffmpeg jumps there (HTTP range / HLS segment) instead of decoding from 0
+    const seekArgs = startAt > 0 ? ['-ss', startAt.toFixed(3)] : [];
     this.ffmpegProcess = spawn('ffmpeg', [
+      ...seekArgs,
       ...inputArgs,
-      '-af', 'aresample=resampler=soxr:precision=28,bass=g=4:f=75:w=0.7,equalizer=f=250:t=q:w=1:g=-2,treble=g=1.5:f=5000,alimiter=limit=0.98:level=disabled',
+      // Flat: no EQ or limiter (they colored and squashed the music); only a high-quality resample to 48 kHz
+      '-af', 'aresample=resampler=soxr:precision=28',
       '-f', 's16le',
       '-ar', String(SAMPLE_RATE),
       '-ac', String(CHANNELS),
@@ -624,7 +630,9 @@ class MusicBot {
       stderrBuf += data.toString();
     });
 
-    this.ffmpegProcess.on('close', (code) => {
+    const ffmpeg = this.ffmpegProcess;
+    ffmpeg.on('close', (code) => {
+      if (this.ffmpegProcess !== ffmpeg) return; // replaced by a seek or a new track
       this.ffmpegDone = true;
       this.ffmpegProcess = null;
       if (code !== 0 && code !== null) {
@@ -657,6 +665,7 @@ class MusicBot {
 
     // Start the playback loop
     this.isPlaybackLoopRunning = true;
+    this.loopGen = (this.loopGen || 0) + 1;
     this.nextFrameTime = hrtime.bigint();
     this._scheduleNextFrame();
   }
@@ -666,23 +675,24 @@ class MusicBot {
    */
   _scheduleNextFrame() {
     if (!this.isPlaybackLoopRunning || !this.isPlaying || this.isPaused) return;
+    const gen = this.loopGen;
 
     const now = hrtime.bigint();
     const delayNs = this.nextFrameTime - now;
     const delayMs = Number(delayNs) / 1_000_000;
 
     if (delayMs > 1) {
-      this.playbackTimeout = setTimeout(() => this._processFrame(), Math.max(1, delayMs - 1));
+      this.playbackTimeout = setTimeout(() => this._processFrame(gen), Math.max(1, delayMs - 1));
     } else {
-      setImmediate(() => this._processFrame());
+      setImmediate(() => this._processFrame(gen));
     }
   }
 
   /**
    * Process a single audio frame: dequeue PCM data and send to LiveKit AudioSource
    */
-  async _processFrame() {
-    if (!this.isPlaybackLoopRunning || !this.isPlaying || this.isPaused) return;
+  async _processFrame(gen) {
+    if (gen !== this.loopGen || !this.isPlaybackLoopRunning || !this.isPlaying || this.isPaused) return;
 
     const bufferSize = this.frameQueue.length;
 
@@ -692,6 +702,7 @@ class MusicBot {
 
       try {
         await this.audioSource.captureFrame(audioFrame);
+        if (gen !== this.loopGen) return; // paused, skipped or restarted while we waited
         this.framesPlayed++;
 
         if (this.framesPlayed % 500 === 0) {
@@ -701,13 +712,8 @@ class MusicBot {
         console.error(`[MusicBot:${this.channelId}] captureFrame error:`, e.message);
       }
 
-      this.nextFrameTime += FRAME_INTERVAL_NS;
-
-      // Slow down slightly if buffer is low
-      if (bufferSize < LOW_BUFFER_THRESHOLD && !this.ffmpegDone) {
-        this.nextFrameTime += BigInt(1_000_000); // +1ms
-      }
-
+      // captureFrame() already waited for room in the native queue: send the next frame right away
+      this.nextFrameTime = BigInt(0);
       this._scheduleNextFrame();
 
     } else if (this.ffmpegDone && bufferSize === 0) {
@@ -730,6 +736,9 @@ class MusicBot {
    */
   _stopPlayback() {
     this.isPlaybackLoopRunning = false;
+    this._clearPauseTimer();
+    this.loopGen = (this.loopGen || 0) + 1;
+    this.audioSource?.clearQueue();
 
     if (this.playbackTimeout) {
       clearTimeout(this.playbackTimeout);
@@ -792,6 +801,9 @@ class MusicBot {
     if (!this.isPlaying || this.isPaused) return;
     this.isPaused = true;
     this.isPlaybackLoopRunning = false;
+    this.loopGen = (this.loopGen || 0) + 1;
+    this.audioSource?.clearQueue(); // stop now, not after the queued 200ms
+    this._startPauseTimer();
     this.pauseOffset = (Date.now() - this.playStartTime) / 1000;
 
     if (this.playbackTimeout) {
@@ -800,15 +812,60 @@ class MusicBot {
     }
   }
 
+  // Paused for _PAUSE_TIMEOUT: kill ffmpeg, free the queue and leave the room (the API resets the channel's music state)
+  _startPauseTimer() {
+    this._clearPauseTimer();
+    this._pauseTimer = setTimeout(() => {
+      this._pauseTimer = null;
+      if (!this.isPaused || this._destroyed) return;
+      console.log(`[MusicBot:${this.channelId}] Paused for ${this._PAUSE_TIMEOUT / 60000} min — leaving`);
+      this._autoLeave('paused_timeout');
+    }, this._PAUSE_TIMEOUT);
+  }
+
+  _clearPauseTimer() {
+    if (this._pauseTimer) clearTimeout(this._pauseTimer);
+    this._pauseTimer = null;
+  }
+
+  /**
+   * Jump to `seconds` in the current track: restart ffmpeg there. Keeps the paused state.
+   */
+  async seek(seconds) {
+    const src = this.currentSource;
+    if (!src || (!this.isPlaying && !this.isPaused)) throw new Error('Nothing playing');
+    const t = Math.max(0, Number(seconds) || 0);
+    const wasPaused = this.isPaused;
+    this._clearPauseTimer();
+    this._stopPlayback();
+    this.isPlaying = true;
+    this.isPaused = false;
+    this.playStartTime = Date.now() - t * 1000;
+    this.pauseOffset = 0;
+    try {
+      const inputStream = src.isDirect ? await openPublicStream(src.trackUrl, src.httpHeaders) : null;
+      await this._startPipeline(src.audioUrl, src.isHLS, src.httpHeaders, inputStream, t);
+    } catch (error) {
+      this.isPlaying = false;
+      throw error;
+    }
+    // _startPipeline waited for its buffer: count from now so the position stays t
+    this.playStartTime = Date.now() - t * 1000;
+    if (wasPaused) await this.pause();
+    return this.getPosition();
+  }
+
   /**
    * Resume playback from paused position
    */
   async resume() {
     if (!this.isPaused) return;
+    this._clearPauseTimer();
 
     this.isPaused = false;
     this.isPlaying = true;
     this.isPlaybackLoopRunning = true;
+    this.loopGen = (this.loopGen || 0) + 1;
     this.playStartTime = Date.now() - (this.pauseOffset * 1000);
     this.nextFrameTime = hrtime.bigint();
     this._scheduleNextFrame();
