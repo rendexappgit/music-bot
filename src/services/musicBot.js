@@ -48,21 +48,21 @@ const E2EE_OPTIONS = {
   keyProviderOptions: { sharedKey: new Uint8Array(require('crypto').randomBytes(32)), ratchetSalt: new TextEncoder().encode('LKFrameEncryptionKey'), ratchetWindowSize: 0, failureTolerance: -1 },
 };
 
-// rtc-node 0.12's FrameCryptor.setKeyIndex leaves out trackSid, which the FFI requires ("required field not set"):
+// rtc-node's FrameCryptor.setKeyIndex leaves out trackSid, which the FFI requires ("required field not set"):
 // list the cryptors and send the request ourselves. Same module instances as the package (absolute paths).
+// rtc-node 1.x: protos come from @livekit/rtc-ffi-bindings (protobuf-es v1 classes). Same as @rendex/sdk/voice.
 const LK_DIST = require('path').dirname(require.resolve('@livekit/rtc-node'));
 const { FfiClient } = require(`${LK_DIST}/ffi_client.cjs`);
-const { E2eeRequestSchema, FrameCryptorSetKeyIndexRequestSchema } = require(`${LK_DIST}/proto/e2ee_pb.cjs`);
-const { create } = require(require.resolve('@bufbuild/protobuf', { paths: [LK_DIST] }));
+const { E2eeRequest } = require(require.resolve('@livekit/rtc-ffi-bindings', { paths: [LK_DIST] }));
 
 function setOwnKeyIndex(room, identity, keyIndex) {
   const roomHandle = room.e2eeManager.roomHandle;
-  const e2ee = (message) => FfiClient.instance.request({ message: { case: 'e2ee', value: create(E2eeRequestSchema, { roomHandle, message }) } });
+  const e2ee = (message) => FfiClient.instance.request({ message: { case: 'e2ee', value: new E2eeRequest({ roomHandle, message }) } });
   const res = e2ee({ case: 'managerGetFrameCryptors', value: {} });
   console.log(`[MusicBot] E2EE slot ${keyIndex}; cryptors:`, res.message.value.frameCryptors.map((c) => `${c.participantIdentity}/${c.trackSid}/k${c.keyIndex}/${c.enabled ? 'on' : 'off'}`).join(' '));
   for (const c of res.message.value.frameCryptors) {
     if (c.participantIdentity !== identity || !c.trackSid) continue;
-    e2ee({ case: 'cryptorSetKeyIndex', value: create(FrameCryptorSetKeyIndexRequestSchema, { participantIdentity: identity, trackSid: c.trackSid, keyIndex }) });
+    e2ee({ case: 'cryptorSetKeyIndex', value: { participantIdentity: identity, trackSid: c.trackSid, keyIndex } });
   }
 }
 
