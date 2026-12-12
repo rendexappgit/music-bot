@@ -19,6 +19,7 @@ const { Room, RoomEvent, LocalAudioTrack, AudioSource, AudioFrame, TrackPublishO
 
 const config = require('../config');
 // Track URLs come from end users: see urlSafety.js for the SSRF guards.
+const { startStereoRelay } = require('./stereoSignal');
 const { YTDLP_EXTRACTORS, isSafeRemoteUrl, isExtractorUrl, assertPublicHost, openPublicStream } = require('./urlSafety');
 
 // Audio settings (48kHz stereo — LiveKit standard)
@@ -177,8 +178,11 @@ class MusicBot {
       console.log(`[MusicBot:${this.channelId}] Calling room.connect()...`);
       const connectStart = Date.now();
 
+      // Signaling via the stereo relay (see stereoSignal.js), else the music is published as mono speech Opus
+      this.signalRelay?.close();
+      this.signalRelay = await startStereoRelay(this.livekitUrl);
       // Add a 15s timeout to prevent room.connect() from hanging forever
-      const connectPromise = this.room.connect(this.livekitUrl, this.token, {
+      const connectPromise = this.room.connect(this.signalRelay.url, this.token, {
         autoSubscribe: false,
         ...(this.e2ee ? { e2ee: E2EE_OPTIONS } : {}),
       });
@@ -194,6 +198,8 @@ class MusicBot {
       // Clean up the room on failure
       try { await this.room.disconnect(); } catch {}
       this.room = null;
+      this.signalRelay?.close();
+      this.signalRelay = null;
       throw connectErr;
     }
 
@@ -210,7 +216,7 @@ class MusicBot {
       this.audioTrack = LocalAudioTrack.createAudioTrack('music', this.audioSource);
       console.log(`[MusicBot:${this.channelId}] LocalAudioTrack created`);
 
-      // Hi-fi music: 510kbps Opus stereo, no DTX (silence detection kills music), no RED (redundant encoding overhead)
+      // Hi-fi music: 320kbps Opus stereo (the relay makes it stereo), no DTX (silence detection kills music), no RED (redundant encoding overhead)
       const publishOptions = new TrackPublishOptions({
         source: TrackSource.SOURCE_MICROPHONE,
         audioEncoding: { maxBitrate: BigInt(320000) },
@@ -394,6 +400,8 @@ class MusicBot {
       try { await this.room.disconnect(); } catch {}
       this.room = null;
     }
+    this.signalRelay?.close();
+    this.signalRelay = null;
 
     this.audioSource = null;
     this.audioTrack = null;
